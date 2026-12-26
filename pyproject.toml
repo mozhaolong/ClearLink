@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clearlink"
+version = "1.0.0"
+description = "ClearLink — 密级感知的 Agent 协作审批层（Wiki 摘要 + 批量审批 + 受控释放 + 跨网络双人协作）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "ClearLink Contributors" }]
+dependencies = []
+
+[project.optional-dependencies]
+presidio = ["presidio-analyzer>=2.2"]
+dev = []
+
+[project.scripts]
+clearlink = "clearlink.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
