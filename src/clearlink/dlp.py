@@ -8,12 +8,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import threading
 import unicodedata
 from dataclasses import dataclass
 from datetime import date
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 _TYPE_PRIORITY = {
     "private_key": 100,
@@ -175,7 +177,46 @@ _RAW_PATTERNS: Sequence[Tuple[str, "re.Pattern[str]"]] = (
         "bank_card",
         re.compile(r"(?<![0-9A-Za-z])[0-9](?:[ .\t-]{0,3}[0-9]){15,18}(?![0-9A-Za-z])(?!(?:[ .\t-]*[0-9]))"),
     ),
+    # 内置 IPv4：四段 0~255，本地/占位/版本号上下文在 _collect 中过滤；
+    # 尾部允许英文句号（句末标点），但拒绝 8.8.8.8.9 / 8.8.8.8.example 这类更长分段
+    (
+        "ipv4",
+        re.compile(
+            r"(?<![0-9A-Za-z.])\d{1,3}(?:\.\d{1,3}){3}"
+            r"(?![0-9A-Za-z]|\.[0-9A-Za-z])"
+        ),
+    ),
 )
+
+# 明显本地/占位 IPv4 网段：不视为需要脱敏的“真实可路由 IP”
+_LOCAL_IPV4_NETWORKS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("255.255.255.255/32"),
+)
+
+# 文档示例占位符（大小写不敏感）：用于过滤凭据规则误报
+_PLACEHOLDER_EXACT_RE = re.compile(
+    r"^(?:"
+    r"(?:your|my)[_-]?(?:api[_-]?key|token|password|passwd|secret|key|credential)(?:[_-]?here)?"
+    r"|(?:api[_-]?key|token|password|passwd|secret|key|credential)(?:[_-]?here)?"
+    r"|(?:change|replace|update)[_-]?me(?:[_-].*)?"
+    r"|(?:example|sample|dummy|fake|placeholder|todo)"
+    r"(?:[_-]?(?:api[_-]?key|token|password|passwd|secret|key|value))?"
+    r"|x{3,}|\*{3,}|\.{3,}|-{3,}"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Presidio 可选适配：进程级单例缓存（不在每次 detect 时重新实例化）
+_PRESIDIO_LOCK = threading.Lock()
+_PRESIDIO_CACHE: Dict[str, Optional[Any]] = {}
 
 _ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 _ID_CHECK = "10X98765432"
@@ -369,17 +410,76 @@ def _private_key_spans(norm: str) -> List[Tuple[int, int]]:
     return spans
 
 
+def _presidio_language() -> str:
+    """读取可选的 Presidio 语言配置；未设置时返回 auto（中英自动选择）。"""
+    raw = os.environ.get("CLEARLINK_PRESIDIO_LANG", "")
+    return raw.strip().lower() or "auto"
+
+
+def _create_presidio_engine(language: str) -> Any:
+    """构造 Presidio AnalyzerEngine（独立函数便于测试替换与缓存观测）。"""
+    from presidio_analyzer import AnalyzerEngine  # type: ignore
+
+    if language in ("", "auto"):
+        return AnalyzerEngine()
+    try:
+        return AnalyzerEngine(supported_languages=[language])
+    except TypeError:
+        return AnalyzerEngine()
+
+
+def _get_presidio_engine() -> Optional[Any]:
+    """进程级单例获取 AnalyzerEngine；不可用或未启用时返回 None 并降级内置规则。"""
+    if os.environ.get("CLEARLINK_DLP_ENGINE", "").strip().lower() != "presidio":
+        return None
+    language = _presidio_language()
+    with _PRESIDIO_LOCK:
+        if language not in _PRESIDIO_CACHE:
+            try:
+                _PRESIDIO_CACHE[language] = _create_presidio_engine(language)
+            except Exception:
+                _PRESIDIO_CACHE[language] = None
+        return _PRESIDIO_CACHE[language]
+
+
+def get_dlp_engine_status() -> Dict[str, Any]:
+    """返回当前 DLP 引擎状态，供调用方观测是否发生 Presidio 降级。"""
+    requested = os.environ.get("CLEARLINK_DLP_ENGINE", "").strip().lower() or "builtin"
+    language = _presidio_language()
+    engine = _get_presidio_engine() if requested == "presidio" else None
+    loaded = engine is not None
+    return {
+        "requested_engine": requested,
+        "active_engine": "presidio" if loaded else "builtin",
+        "presidio_requested": requested == "presidio",
+        "presidio_loaded": loaded,
+        "language": language,
+        "degraded": requested == "presidio" and not loaded,
+    }
+
+
 def _presidio_findings(text: str) -> List[Finding]:
     if os.environ.get("CLEARLINK_DLP_ENGINE", "").strip().lower() != "presidio":
         return []
-    try:  # 可选依赖，缺失时静默降级
-        from presidio_analyzer import AnalyzerEngine  # type: ignore
-    except Exception:
+    engine = _get_presidio_engine()
+    if engine is None:
         return []
-    try:
-        engine = AnalyzerEngine()
-        results = engine.analyze(text=text, language="en")
-    except Exception:
+    language = _presidio_language()
+    if language == "auto":
+        # 默认自动支持中英：含中日韩统一表意文字时优先 zh，失败再回退 en
+        candidates = ["zh", "en"] if re.search(r"[\u4e00-\u9fff]", text) else ["en"]
+    else:
+        candidates = [language]
+        if language != "en":
+            candidates.append("en")
+    results = None
+    for candidate in candidates:
+        try:
+            results = engine.analyze(text=text, language=candidate)
+            break
+        except Exception:
+            continue
+    if results is None:
         return []
     findings: List[Finding] = []
     for result in results:
@@ -390,6 +490,75 @@ def _presidio_findings(text: str) -> List[Finding]:
         if 0 <= start < end <= len(text):
             findings.append(Finding(mapped, start, end))
     return findings
+
+
+def _validate_ipv4_candidate(norm: str, start: int, end: int, matched: str) -> bool:
+    """校验 IPv4 候选：四段 0~255，过滤本地/占位地址与版本号上下文。"""
+    parts = matched.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit() or len(part) > 3:
+            return False
+        if len(part) > 1 and part.startswith("0"):
+            return False
+        if int(part) > 255:
+            return False
+    try:
+        address = ipaddress.IPv4Address(matched)
+    except ValueError:
+        return False
+    for network in _LOCAL_IPV4_NETWORKS:
+        if address in network:
+            return False
+    prefix = norm[max(0, start - 16) : start].lower()
+    if re.search(r"(?:version|ver\.?|版本(?:号)?)\s*[:=]?\s*$", prefix):
+        return False
+    return True
+
+
+def _extract_credential_value(matched: str) -> Optional[str]:
+    """从凭据赋值/认证头命中中提取候选值，用于占位符误报过滤。"""
+    lowered = matched.lower()
+    if lowered.startswith("bearer "):
+        return matched[7:].strip().strip("\"'")
+    sep = re.search(r"[:=：]", matched)
+    if sep is None:
+        return None
+    value = matched[sep.end() :].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    return value.strip()
+
+
+def _looks_like_placeholder(value: str) -> bool:
+    """判断凭据候选值是否为常见文档示例占位符（大小写不敏感）。"""
+    if not isinstance(value, str):
+        return True
+    text = value.strip().strip("\"'").strip()
+    if not text:
+        return True
+    lower = text.lower()
+    if _PLACEHOLDER_EXACT_RE.match(lower):
+        return True
+    if re.fullmatch(r"<[^>]{1,80}>", text):
+        return True
+    if re.fullmatch(r"\$\{[^}]{1,80}\}|\$[A-Z_][A-Z0-9_]{2,}", text):
+        return True
+    compact = re.sub(r"[\s._\-*/]", "", lower)
+    if len(compact) >= 6 and len(set(compact)) == 1:
+        return True
+    if compact and set(compact) <= {"x", "*", ".", "-", "_"}:
+        return True
+    # sk-xxxx / sk_live_xxxx 这类前缀 + 全占位后缀
+    prefix_match = re.match(r"^(?:sk|pk|rk|api|key|tok|token|secret)[-_](.+)$", lower)
+    if prefix_match:
+        suffix = re.sub(r"[\s._\-*/]", "", prefix_match.group(1))
+        if suffix and (
+            len(set(suffix)) == 1 and (len(suffix) >= 4 or suffix[0] in "x*.")
+        ):
+            return True
+    return False
 
 
 def _collect(text: str, types: Optional[Iterable[str]] = None) -> List[Finding]:
@@ -438,6 +607,17 @@ def _collect(text: str, types: Optional[Iterable[str]] = None) -> List[Finding]:
                     and _valid_bank_card_span(matched)
                     and not _preceded_by_digit(norm, match.start())
                     and not _touches_decimal(norm, match.start(), match.end())
+                )
+            elif ftype == "api_key":
+                candidate_value = _extract_credential_value(matched)
+                if candidate_value is not None:
+                    if _looks_like_placeholder(candidate_value):
+                        valid = False
+                elif _looks_like_placeholder(matched):
+                    valid = False
+            elif ftype == "ipv4":
+                valid = _validate_ipv4_candidate(
+                    norm, match.start(), match.end(), matched
                 )
             if valid:
                 add_span(ftype, match.start(), match.end())

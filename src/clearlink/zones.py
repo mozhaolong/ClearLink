@@ -14,10 +14,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import stat
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import dlp, models, wiki as wiki_module
 from .errors import ValidationError
@@ -40,6 +41,9 @@ FORCED_IGNORE_DIR_NAMES = (".git", ".clearlink")
 DEFAULT_ALLOWED_PURPOSES_MAX_ITEMS = 20
 DEFAULT_ALLOWED_PURPOSES_MAX_LEN = 200
 RESOURCE_ID_MAX_LEN = 64
+DEFAULT_MAX_TEXT_BYTES = 5 * 1024 * 1024  # 单个文本文件读取上限（5 MiB）
+MAX_TEXT_BYTES_ENV = "CLEARLINK_MAX_TEXT_BYTES"
+PRUNE_ARCHIVED_PREFIX = "[已删除] "
 
 _INTEGER_RE = re.compile(r"^[+-]?\d+$")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
@@ -972,29 +976,92 @@ def _validate_explicit_overrides(project_root: Path, normalized_config: Dict[str
             raise ValidationError(f"overrides 指定的路径存在符号链接/重解析点，拒绝导入: {rel}")
 
 
-def _read_text_content(abs_path: Path, rel_path: str, warnings: List[str]) -> Optional[str]:
-    """安全读取 UTF-8 文本；空文件、二进制或非 UTF-8 文件记录告警并跳过。"""
+def _max_text_bytes() -> int:
+    """读取文本文件大小上限（环境变量 CLEARLINK_MAX_TEXT_BYTES，默认 5 MiB）。"""
+    raw = os.environ.get(MAX_TEXT_BYTES_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MAX_TEXT_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_TEXT_BYTES
+    if value <= 0:
+        return DEFAULT_MAX_TEXT_BYTES
+    return value
+
+
+def _read_text_content(
+    abs_path: Path,
+    rel_path: str,
+    warnings: List[str],
+    skipped_details: List[Dict[str, Any]],
+    max_bytes: int,
+) -> Optional[Tuple[str, str]]:
+    """安全读取文本：读取前按 stat 大小拦截，UTF-8 失败回退 GB18030。
+
+    返回 (normalized_text, encoding)；空文件、二进制、超限或无法解码时记录
+    skipped_details 与 warnings 并返回 None。
+    """
+    try:
+        file_size = int(abs_path.stat().st_size)
+    except OSError:
+        warnings.append(f"跳过无法读取的文件: {rel_path}")
+        skipped_details.append({"path": rel_path, "reason": "unreadable"})
+        return None
+    if file_size > max_bytes:
+        warnings.append(
+            f"跳过超大文件（超过大小上限 {max_bytes} 字节）: {rel_path}"
+        )
+        skipped_details.append(
+            {"path": rel_path, "reason": "oversize", "size": file_size}
+        )
+        return None
     try:
         data = abs_path.read_bytes()
     except OSError:
         warnings.append(f"跳过无法读取的文件: {rel_path}")
+        skipped_details.append({"path": rel_path, "reason": "unreadable"})
+        return None
+    if len(data) > max_bytes:
+        warnings.append(
+            f"跳过超大文件（超过大小上限 {max_bytes} 字节）: {rel_path}"
+        )
+        skipped_details.append(
+            {"path": rel_path, "reason": "oversize", "size": len(data)}
+        )
         return None
     if not data:
         warnings.append(f"跳过空文件: {rel_path}")
+        skipped_details.append({"path": rel_path, "reason": "empty"})
         return None
     if b"\x00" in data:
         warnings.append(f"跳过疑似二进制文件: {rel_path}")
+        skipped_details.append(
+            {"path": rel_path, "reason": "binary", "size": len(data)}
+        )
         return None
+    encoding = "utf-8"
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
-        warnings.append(f"跳过非 UTF-8 文本文件: {rel_path}")
-        return None
+        try:
+            text = data.decode("gb18030")
+        except UnicodeDecodeError:
+            warnings.append(
+                f"跳过非 UTF-8 文本文件（UTF-8/GB18030 均无法解码）: {rel_path}"
+            )
+            skipped_details.append({"path": rel_path, "reason": "encoding_error"})
+            return None
+        encoding = "gb18030"
+        warnings.append(
+            f"文本文件非 UTF-8，已按 GB18030 回退解码: {rel_path}"
+        )
     normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not normalized:
         warnings.append(f"跳过空白文件: {rel_path}")
+        skipped_details.append({"path": rel_path, "reason": "empty"})
         return None
-    return normalized + "\n"
+    return normalized + "\n", encoding
 
 
 def _default_title(rel_path: str) -> str:
@@ -1019,7 +1086,13 @@ def _plan_entries(
     normalized_config: Dict[str, Any],
     owner: Dict[str, str],
     ts: str,
-) -> Tuple[List[Dict[str, Any]], Dict[str, int], List[str], Dict[str, int]]:
+) -> Tuple[
+    List[Dict[str, Any]],
+    Dict[str, int],
+    List[str],
+    Dict[str, int],
+    List[Dict[str, Any]],
+]:
     """只读扫描项目并生成完整入库规划（不写数据库、不改原文件）。"""
     counts: Dict[str, int] = {
         models.ZONE_GREEN: 0,
@@ -1032,6 +1105,8 @@ def _plan_entries(
         "skipped": 0,
     }
     warnings: List[str] = []
+    skipped_details: List[Dict[str, Any]] = []
+    max_bytes = _max_text_bytes()
     planned: List[Dict[str, Any]] = []
     zone_counts: Dict[str, int] = {
         models.ZONE_GREEN: 0,
@@ -1054,12 +1129,14 @@ def _plan_entries(
                 raise ValidationError(f"overrides 指定的路径是符号链接/重解析点，拒绝导入: {rel_path}")
             warnings.append(f"跳过符号链接/重解析点以防绕过分区规则: {rel_path}")
             counts["skipped"] += 1
+            skipped_details.append({"path": rel_path, "reason": "symlink"})
             continue
         try:
             resolved_file = abs_path.resolve()
         except OSError:
             warnings.append(f"跳过无法解析的文件: {rel_path}")
             counts["skipped"] += 1
+            skipped_details.append({"path": rel_path, "reason": "unreadable"})
             continue
         try:
             resolved_file.relative_to(resolved_root)
@@ -1068,12 +1145,14 @@ def _plan_entries(
                 raise ValidationError(f"overrides 指定的路径越出项目根目录: {rel_path}")
             warnings.append(f"跳过越出项目根目录的文件: {rel_path}")
             counts["skipped"] += 1
+            skipped_details.append({"path": rel_path, "reason": "outside_root"})
             continue
         if resolved_file != abs_path:
             if rel_path in override_paths:
                 raise ValidationError(f"overrides 指定的路径存在符号链接/重解析点，拒绝导入: {rel_path}")
             warnings.append(f"跳过符号链接/重解析点以防绕过分区规则: {rel_path}")
             counts["skipped"] += 1
+            skipped_details.append({"path": rel_path, "reason": "symlink"})
             continue
         if not abs_path.is_file():
             continue
@@ -1090,10 +1169,13 @@ def _plan_entries(
             counts["unclassified"] += 1
             continue
 
-        content = _read_text_content(abs_path, rel_path, warnings)
-        if content is None:
+        read_result = _read_text_content(
+            abs_path, rel_path, warnings, skipped_details, max_bytes
+        )
+        if read_result is None:
             counts["skipped"] += 1
             continue
+        content, content_encoding = read_result
 
         source = match.get("source", "rule")
         override = match if source == "override" else {}
@@ -1160,6 +1242,7 @@ def _plan_entries(
                 "allowed_purposes": allowed_purposes,
                 "file": rel_path,
                 "wiki_file": wiki_file,
+                "encoding": content_encoding,
                 "source": source,
                 "reason": match.get("reason") or "",
                 "confidence": match.get("confidence") or "",
@@ -1172,10 +1255,80 @@ def _plan_entries(
             counts["wiki"] += 1
         zone_counts[zone] += 1
 
-    return planned, counts, warnings, zone_counts
+    return planned, counts, warnings, zone_counts, skipped_details
 
 
 # ---------------------------------------------------------------- 项目索引入库
+
+
+def _project_provenance_hash(project_root: Path) -> str:
+    """计算规范化项目根目录的稳定 provenance 哈希（用于增量对账隔离不同项目）。"""
+    canonical = os.path.normcase(str(project_root.resolve())).replace("\\", "/")
+    return models.sha256_text(canonical)
+
+
+def _load_owner_resource_provenance(
+    conn: sqlite3.Connection, owner_id: str
+) -> Dict[str, Optional[str]]:
+    """读取某 owner 每个资源最近一次 zones 导入的 provenance 项目哈希。
+
+    provenance 来自最近一条 `resource_seeded` 审计事件的 detail.project_root_hash；
+    没有该字段的演示/手建/其他来源资源返回 None，对账时绝不视为可 prune。
+    """
+    result: Dict[str, Optional[str]] = {}
+    try:
+        rows = conn.execute(
+            """SELECT r.id AS id,
+                      (SELECT a.detail FROM audit_events a
+                        WHERE a.action = 'resource_seeded' AND a.target_id = r.id
+                        ORDER BY a.seq DESC LIMIT 1) AS detail
+               FROM resources r WHERE r.owner_id = ?""",
+            (owner_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return result
+    for row in rows:
+        try:
+            resource_id = str(row[0])
+            raw_detail = row[1]
+        except (IndexError, TypeError):
+            continue
+        provenance: Optional[str] = None
+        if isinstance(raw_detail, str) and raw_detail:
+            try:
+                detail = json.loads(raw_detail)
+            except (TypeError, ValueError):
+                detail = None
+            if isinstance(detail, dict):
+                value = detail.get("project_root_hash")
+                if isinstance(value, str) and value:
+                    provenance = value
+        result[resource_id] = provenance
+    return result
+
+
+def _read_existing_owner_provenance(
+    db_file: Path, owner_id: str
+) -> Dict[str, Optional[str]]:
+    """只读查询数据库中某 owner 的资源 provenance（用于 dry-run 对账）。"""
+    if not db_file.is_file():
+        return {}
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        try:
+            uri = db_file.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        except sqlite3.Error:
+            conn = sqlite3.connect(str(db_file), timeout=5.0)
+        return _load_owner_resource_provenance(conn, owner_id)
+    except sqlite3.Error:
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
 
 def load_zones(
@@ -1186,12 +1339,16 @@ def load_zones(
     reset: bool = False,
     dry_run: bool = False,
     now: Optional[Any] = None,
+    overwrite_wiki: bool = False,
+    prune: bool = False,
 ) -> Dict[str, Any]:
     """按 `.clearlink/zones.yaml`/`.json` 建立虚拟分区索引并写入网关数据库。
 
     - 绝不移动或修改项目中的任何原始文件；
     - dry_run=True 只做完整校验与规划统计，不写数据库、不删除旧库；
-    - 任一 Wiki 含敏感值会抛 ValidationError 并中止整个导入（不写入半成品）。
+    - 任一 Wiki 含敏感值会抛 ValidationError 并中止整个导入（不写入半成品）；
+    - overwrite_wiki=False 时保留数据库中已发布的高版本（>1）Wiki，避免重导入覆盖；
+    - prune=True 时将本次扫描缺失的同 owner 旧资源 Fail-Closed 归档为 RED 并清空正文。
     """
     root_path = Path(project_root).resolve()
     if not root_path.is_dir():
@@ -1207,8 +1364,12 @@ def load_zones(
         raise ValidationError("分区清单缺少 owner 对象")
     owner = normalized_config["owner"]
     ts = models.iso(now or models.utcnow())
+    provenance_hash = _project_provenance_hash(root_path)
 
-    planned, counts, warnings, zone_counts = _plan_entries(root_path, normalized_config, owner, ts)
+    planned, counts, warnings, zone_counts, skipped_details = _plan_entries(
+        root_path, normalized_config, owner, ts
+    )
+    scanned_ids = {item["id"] for item in planned}
 
     summary_resources: List[Dict[str, Any]] = []
     for item in planned:
@@ -1220,6 +1381,7 @@ def load_zones(
                 "owner_id": item["owner_id"],
                 "category": item["category"],
                 "file": item["file"],
+                "encoding": item.get("encoding", "utf-8"),
                 "wiki_version": item["wiki_version"],
                 "wiki_file": item["wiki_file"],
                 "allowed_purposes": item["allowed_purposes"],
@@ -1229,12 +1391,25 @@ def load_zones(
             }
         )
 
+    existing_provenance = (
+        {}
+        if reset
+        else _read_existing_owner_provenance(db_file, owner["id"])
+    )
+    stale_ids = sorted(
+        rid
+        for rid, provenance in existing_provenance.items()
+        if provenance == provenance_hash and rid not in scanned_ids
+    )
+
     summary: Dict[str, Any] = {
         "root": str(root_path),
         "db_path": str(db_file),
         "manifest": str(manifest_file),
         "project": normalized_config["project"],
         "dry_run": bool(dry_run),
+        "prune": bool(prune),
+        "overwrite_wiki": bool(overwrite_wiki),
         "users": [
             {
                 "id": owner["id"],
@@ -1248,6 +1423,9 @@ def load_zones(
         "resources": summary_resources,
         "counts": counts,
         "warnings": warnings,
+        "skipped_details": skipped_details,
+        "stale_resource_ids": stale_ids,
+        "pruned_resource_ids": [],
     }
     if dry_run:
         return summary
@@ -1258,6 +1436,22 @@ def load_zones(
 
     store = Store(db_file)
     try:
+        existing_resources = {
+            res["id"]: res
+            for res in store.list_resources()
+            if res["owner_id"] == owner["id"]
+        }
+        latest_provenance = (
+            {} if reset else _load_owner_resource_provenance(store.conn, owner["id"])
+        )
+        effective_stale_ids = sorted(
+            rid
+            for rid, provenance in latest_provenance.items()
+            if provenance == provenance_hash and rid not in scanned_ids
+        )
+        summary["stale_resource_ids"] = effective_stale_ids
+        summary_by_id = {entry["id"]: entry for entry in summary_resources}
+        pruned_ids: List[str] = []
         with store.transaction():
             store.upsert_user(
                 owner["id"],
@@ -1280,6 +1474,30 @@ def load_zones(
                 ts=ts,
             )
             for item in planned:
+                existing = existing_resources.get(item["id"])
+                effective_wiki = item["wiki"]
+                effective_version = item["wiki_version"]
+                wiki_preserved = False
+                if (
+                    existing is not None
+                    and int(existing.get("wiki_version") or 0) > 1
+                    and not overwrite_wiki
+                ):
+                    effective_wiki = existing.get("wiki")
+                    effective_version = int(existing.get("wiki_version") or 0)
+                    wiki_preserved = True
+                    entry = summary_by_id.get(item["id"])
+                    if entry is not None:
+                        entry["wiki_version"] = effective_version
+                        entry["wiki_preserved"] = True
+                    if effective_wiki is not None and item["wiki"] is None:
+                        counts["wiki"] = int(counts.get("wiki") or 0) + 1
+                    preserve_warning = (
+                        f"资源 {item['id']}（{item['file']}）已存在高版本 Wiki v{effective_version}，"
+                        "本次导入保留既有版本（如需覆盖请传 overwrite_wiki=True / --overwrite-wiki）"
+                    )
+                    if preserve_warning not in warnings:
+                        warnings.append(preserve_warning)
                 stored = store.upsert_resource(
                     item["id"],
                     title=item["title"],
@@ -1288,8 +1506,8 @@ def load_zones(
                     content=item["content"],
                     media_type=item["media_type"],
                     category=item["category"],
-                    wiki=item["wiki"],
-                    wiki_version=item["wiki_version"],
+                    wiki=effective_wiki,
+                    wiki_version=effective_version,
                     allowed_purposes=item["allowed_purposes"],
                     created_at=ts,
                     updated_at=ts,
@@ -1304,25 +1522,68 @@ def load_zones(
                         "content_hash": stored["content_hash"],
                         "source": "zones_import",
                         "file": item["file"],
+                        "project_root_hash": provenance_hash,
                     },
                     ts=ts,
                 )
-                if item["wiki"] is not None:
-                    wiki_obj = item["wiki"]
+                if effective_wiki is not None and not wiki_preserved:
                     store.append_audit(
                         owner["id"],
                         "wiki_published",
                         "resource",
                         stored["id"],
                         {
-                            "wiki_version": item["wiki_version"],
-                            "topics": len(wiki_obj["topics"]),
-                            "highlights": len(wiki_obj["highlights"]),
-                            "text_length": len(wiki_module.wiki_text(wiki_obj)),
+                            "wiki_version": effective_version,
+                            "topics": len(effective_wiki["topics"]),
+                            "highlights": len(effective_wiki["highlights"]),
+                            "text_length": len(wiki_module.wiki_text(effective_wiki)),
                             "source": "zones_import",
                         },
                         ts=ts,
                     )
+            if prune and effective_stale_ids:
+                for resource_id in effective_stale_ids:
+                    existing = existing_resources.get(resource_id)
+                    if existing is None:
+                        continue
+                    old_title = str(existing.get("title") or "")
+                    if (
+                        existing.get("zone") == models.ZONE_RED
+                        and existing.get("content") == ""
+                        and old_title.startswith(PRUNE_ARCHIVED_PREFIX)
+                    ):
+                        continue
+                    archived_title = (PRUNE_ARCHIVED_PREFIX + old_title)[:200]
+                    store.upsert_resource(
+                        resource_id,
+                        title=archived_title,
+                        zone=models.ZONE_RED,
+                        owner_id=existing["owner_id"],
+                        content="",
+                        media_type=existing.get("media_type") or "text/plain",
+                        category=existing.get("category") or "general",
+                        wiki=None,
+                        wiki_version=0,
+                        allowed_purposes=None,
+                        created_at=existing.get("created_at"),
+                        updated_at=ts,
+                    )
+                    store.append_audit(
+                        owner["id"],
+                        "zone_resource_pruned",
+                        "resource",
+                        resource_id,
+                        {
+                            "owner_id": existing["owner_id"],
+                            "reason": "missing_from_project_scan",
+                            "previous_zone": existing.get("zone") or "",
+                            "source": "zones_import",
+                            "project_root_hash": provenance_hash,
+                        },
+                        ts=ts,
+                    )
+                    pruned_ids.append(resource_id)
+        summary["pruned_resource_ids"] = pruned_ids
     finally:
         store.close()
     return summary

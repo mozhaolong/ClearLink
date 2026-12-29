@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
-from clearlink import models
+from clearlink import __version__, models
 from clearlink.errors import (
     AuthenticationError,
     InvalidStateError,
@@ -36,10 +36,12 @@ from clearlink.errors import (
 )
 from clearlink.remote_auth import (
     JOIN_APPROVED,
+    JOIN_CANCELLED,
     JOIN_CLAIMED,
     JOIN_DENIED,
     JOIN_EXPIRED,
     JOIN_PENDING,
+    JOIN_STATUS_CANCELLED,
     RemoteAuthStore,
 )
 from clearlink.seed import seed_demo
@@ -289,7 +291,7 @@ class JoinStateMachineTestCase(unittest.TestCase):
         self.assertEqual(claimed["gateway"], {
             "mcp_path": "/mcp",
             "whoami_path": "/api/whoami",
-            "version": "1.0.0",
+            "version": __version__,
         })
         token_created = models.parse_iso(created["created_at"])
         token_expires = models.parse_iso(claimed["expires_at"])
@@ -719,6 +721,188 @@ class JoinStateMachineTestCase(unittest.TestCase):
             self.auth.get_join_request(req["request_id"])["status"], JOIN_PENDING
         )
 
+    # ------------------------------------------------------------ 服务端真取消 CANCELLED
+
+    def test_cancel_join_request_state_machine_and_audit_redaction(self) -> None:
+        self.assertEqual(JOIN_STATUS_CANCELLED, "CANCELLED")
+        self.assertEqual(JOIN_CANCELLED, "CANCELLED")
+        created = self.auth.create_join_request(
+            "取消测试访客",
+            "验证服务端取消状态机",
+            requested_user_id="cancel_user",
+            org="ocean-lab",
+        )
+        rid = created["request_id"]
+        secret = created["claim_secret"]
+
+        # 空参数 / 错误密钥 / 不存在记录统一鉴权错误且不泄露是否存在
+        for bad_rid, bad_secret in (
+            (rid, ""),
+            ("", secret),
+            (rid, "clsec_wrong_secret"),
+            ("join_does_not_exist", secret),
+        ):
+            with self.assertRaises(AuthenticationError) as ctx:
+                self.auth.cancel_join_request(bad_rid, bad_secret)
+            self.assertIn("建联申请凭证无效", str(ctx.exception))
+        self.assertEqual(
+            self.auth.get_join_request(rid)["status"], JOIN_PENDING
+        )
+
+        cancelled = self.auth.cancel_join_request(rid, secret)
+        self.assertEqual(cancelled["status"], JOIN_STATUS_CANCELLED)
+        self.assertEqual(cancelled["decision_note"], "cancelled_by_requester")
+        self.assertIsNotNone(cancelled["decided_at"])
+        self.assertEqual(cancelled["already_cancelled"], False)
+        self.assertNotIn("claim_secret_hash", cancelled)
+
+        # PENDING 队列不再包含孤儿；CANCELLED 筛选可见
+        self.assertEqual(self.auth.list_join_requests(status="PENDING"), [])
+        listed = self.auth.list_join_requests(status="CANCELLED")
+        self.assertEqual([row["request_id"] for row in listed], [rid])
+        self.assertNotIn(secret, json.dumps(listed, ensure_ascii=False))
+
+        # 不可再批准/拒绝/领取，已取消可幂等返回
+        with self.assertRaises(InvalidStateError):
+            self.auth.decide_join_request("alice", rid, "approve")
+        with self.assertRaises(InvalidStateError):
+            self.auth.decide_join_request("alice", rid, "deny")
+        view = self.auth.check_and_claim_join_request(rid, secret, claim=True)
+        self.assertEqual(view["status"], JOIN_STATUS_CANCELLED)
+        self.assertNotIn("token", view)
+        again = self.auth.cancel_join_request(rid, secret)
+        self.assertEqual(again["status"], JOIN_STATUS_CANCELLED)
+        self.assertTrue(again["already_cancelled"])
+
+        # 审计 join_request_cancelled 仅含脱敏元数据，绝不含明文或前缀
+        events = [
+            e for e in self._audit_events() if e["action"] == "join_request_cancelled"
+        ]
+        self.assertEqual(len(events), 1)
+        detail_blob = json.dumps(events[0]["detail"], ensure_ascii=False)
+        self.assertNotIn(secret, detail_blob)
+        self.assertNotIn(secret[:12], detail_blob)
+        self.assertEqual(events[0]["detail"]["request_id"], rid)
+        self.assertEqual(
+            events[0]["detail"]["decision_note"], "cancelled_by_requester"
+        )
+        self.assertTrue(self.store.verify_audit_chain()["valid"])
+        self.assertNotIn(secret, self._db_dump())
+
+        # 已 APPROVED / DENIED / CLAIMED / EXPIRED 均拒绝取消
+        approved = self.auth.create_join_request(
+            "已批准访客", "已批准不可取消", requested_user_id="cancel_approved"
+        )
+        self.auth.decide_join_request("alice", approved["request_id"], "approve")
+        with self.assertRaises(InvalidStateError):
+            self.auth.cancel_join_request(
+                approved["request_id"], approved["claim_secret"]
+            )
+        self.assertEqual(
+            self.auth.get_join_request(approved["request_id"])["status"],
+            JOIN_APPROVED,
+        )
+
+        denied = self.auth.create_join_request(
+            "已拒绝访客", "已拒绝不可取消", requested_user_id="cancel_denied"
+        )
+        self.auth.decide_join_request("alice", denied["request_id"], "deny")
+        with self.assertRaises(InvalidStateError):
+            self.auth.cancel_join_request(
+                denied["request_id"], denied["claim_secret"]
+            )
+        self.assertEqual(
+            self.auth.get_join_request(denied["request_id"])["status"],
+            JOIN_DENIED,
+        )
+
+        claimed_req = self.auth.create_join_request(
+            "已领取访客", "已领取不可取消", requested_user_id="cancel_claimed"
+        )
+        self.auth.decide_join_request(
+            "alice", claimed_req["request_id"], "approve"
+        )
+        claimed = self.auth.check_and_claim_join_request(
+            claimed_req["request_id"], claimed_req["claim_secret"]
+        )
+        self.assertEqual(claimed["status"], JOIN_CLAIMED)
+        with self.assertRaises(InvalidStateError):
+            self.auth.cancel_join_request(
+                claimed_req["request_id"], claimed_req["claim_secret"]
+            )
+
+        expiring = self.auth.create_join_request(
+            "将过期访客", "过期不可取消", requested_user_id="cancel_expired"
+        )
+        self.clock.advance(86401)
+        with self.assertRaises(InvalidStateError):
+            self.auth.cancel_join_request(
+                expiring["request_id"], expiring["claim_secret"]
+            )
+        self.assertEqual(
+            self.auth.get_join_request(expiring["request_id"])["status"],
+            JOIN_EXPIRED,
+        )
+
+    def test_cancel_join_request_migrates_legacy_check_constraint(self) -> None:
+        legacy_db = self.tmpdir / "legacy_join.db"
+        store = Store(legacy_db)
+        self.addCleanup(store.close)
+        raw_secret = "clsec_legacy_cancel_secret_123"
+        request_id = "join_legacy_cancel_1"
+        now_iso = models.iso(self.clock.now)
+        with store.transaction():
+            store.conn.execute(
+                """CREATE TABLE join_requests (
+                    id TEXT PRIMARY KEY,
+                    requester_name TEXT NOT NULL,
+                    requested_user_id TEXT NOT NULL DEFAULT '',
+                    org TEXT NOT NULL DEFAULT 'remote-collab',
+                    purpose TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    claim_secret_hash TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL DEFAULT 'PENDING'
+                        CHECK(status IN ('PENDING','APPROVED','DENIED','CLAIMED','EXPIRED')),
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    decided_by TEXT,
+                    decided_at TEXT,
+                    decision_note TEXT NOT NULL DEFAULT '',
+                    approved_user_id TEXT,
+                    approved_role TEXT,
+                    approved_clearance TEXT,
+                    token_ttl_seconds INTEGER,
+                    claimed_at TEXT,
+                    claimed_token_id TEXT
+                )"""
+            )
+            store.conn.execute(
+                """INSERT INTO join_requests
+                (id, requester_name, requested_user_id, org, purpose, label,
+                 claim_secret_hash, status, created_at, expires_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    request_id,
+                    "旧库访客",
+                    "legacy_cancel_user",
+                    "legacy-org",
+                    "旧库迁移取消验证",
+                    "",
+                    hashlib.sha256(raw_secret.encode("utf-8")).hexdigest(),
+                    "PENDING",
+                    now_iso,
+                    models.iso(self.clock.now + timedelta(seconds=3600)),
+                ),
+            )
+        # 构造 RemoteAuthStore 触发旧 CHECK 约束表无损重建
+        auth = RemoteAuthStore(store, clock=self.clock)
+        result = auth.cancel_join_request(request_id, raw_secret)
+        self.assertEqual(result["status"], JOIN_STATUS_CANCELLED)
+        self.assertEqual(auth.list_join_requests(status="PENDING"), [])
+        self.assertEqual(
+            auth.get_join_request(request_id)["requester_name"], "旧库访客"
+        )
+
 
 class _RedirectCaught(Exception):
     """捕获 303 重定向，避免 urllib 自动跟随。"""
@@ -991,7 +1175,7 @@ class WebRemoteTestCase(unittest.TestCase):
         rid1, rid2 = req1["request_id"], req2["request_id"]
 
         # 批准 req1（表单提交）
-        status, body, _, location = self._fetch(
+        status, body, headers, location = self._fetch(
             "/remote/join/decide",
             form={
                 "user": "alice",
@@ -1005,8 +1189,9 @@ class WebRemoteTestCase(unittest.TestCase):
             headers={"Origin": self.base_url},
         )
         self.assertEqual(status, 303, body)
-        self.assertTrue(location.startswith("/remote?token="), location)
-        self.assertTrue(location.endswith("#join-decided"), location)
+        self.assertEqual(location, "/remote#join-decided")
+        self.assertNotIn("token=", location)
+        self.assertIn("clearlink_session=", headers.get("Set-Cookie", ""))
         row1 = self._join_row(rid1)
         self.assertEqual(row1["status"], JOIN_APPROVED)
         self.assertEqual(row1["approved_user_id"], "dana")
@@ -1041,7 +1226,7 @@ class WebRemoteTestCase(unittest.TestCase):
         self.assertIn("有 1 条远程建联申请待审批", home)
 
         # 拒绝 req2（表单提交）
-        status, body, _, location = self._fetch(
+        status, body, headers, location = self._fetch(
             "/remote/join/decide",
             form={
                 "user": "alice",
@@ -1052,8 +1237,9 @@ class WebRemoteTestCase(unittest.TestCase):
             headers={"Origin": self.base_url},
         )
         self.assertEqual(status, 303, body)
-        self.assertTrue(location.startswith("/remote?token="), location)
-        self.assertTrue(location.endswith("#join-decided"), location)
+        self.assertEqual(location, "/remote#join-decided")
+        self.assertNotIn("token=", location)
+        self.assertIn("clearlink_session=", headers.get("Set-Cookie", ""))
         row2 = self._join_row(rid2)
         self.assertEqual(row2["status"], JOIN_DENIED)
         self.assertEqual(row2["decided_by"], "alice")
@@ -1179,7 +1365,7 @@ class WebRemoteTestCase(unittest.TestCase):
         with self.assertRaises(AuthenticationError):
             self.auth.claim_invite(code)
 
-        # 不填 public_url：仍生成配对码与 --url/--code 加入命令
+        # 不填 public_url：仍生成配对码与黄色引导提示，但绝不输出 <网关URL> 假占位命令
         status, body2, headers2, _ = self._fetch(
             "/remote/invite",
             form={
@@ -1196,11 +1382,17 @@ class WebRemoteTestCase(unittest.TestCase):
         code2 = self._extract_invite_code(body2)
         self.assertNotEqual(code2, code)
         self.assertIn("未填写对外网关地址", body2)
-        self.assertIn("--url", html.unescape(body2))
-        self.assertIn(
+        self.assertIn("warning-box", body2)
+        self.assertNotIn("<网关URL>", body2)
+        self.assertNotIn("--url <网关URL>", html.unescape(body2))
+        self.assertNotIn(
             f'python scripts/clearlink.py join --url <网关URL> --code "{code2}"',
             html.unescape(body2),
         )
+        self.assertNotIn("<svg", body2)
+        # 一次性明文响应禁止缓存
+        self.assertIn("no-store", headers2.get("Cache-Control", ""))
+        self.assertIn("no-cache", headers2.get("Pragma", ""))
 
         # 非法角色（admin）与缺失合作方 ID 拒绝，不新增邀请
         before_count = len(self.auth.list_invites())
@@ -1256,15 +1448,16 @@ class WebRemoteTestCase(unittest.TestCase):
         self.assertNotIn(raw_token, page)
         self.assertNotIn(created["claim_secret"], page)
 
-        # 表单吊销：立即生效 + 303 回 /remote
-        status, body, _, location = self._fetch(
+        # 表单吊销：立即生效 + 303 回 /remote（干净锚点，不回拼 token）
+        status, body, headers, location = self._fetch(
             "/remote/token/revoke",
             form={"user": "alice", "token_id": token_id, "reason": "合作结束"},
             headers={"Origin": self.base_url},
         )
         self.assertEqual(status, 303, body)
-        self.assertTrue(location.startswith("/remote?token="), location)
-        self.assertTrue(location.endswith("#token-revoked"), location)
+        self.assertEqual(location, "/remote#token-revoked")
+        self.assertNotIn("token=", location)
+        self.assertIn("clearlink_session=", headers.get("Set-Cookie", ""))
         raw_tok_row = self.store.conn.execute(
             "SELECT * FROM api_tokens WHERE id=?", (token_id,)
         ).fetchone()

@@ -1,14 +1,14 @@
 # Spec — 跨网络协作：远程网关、MCP stdio↔HTTPS 代理桥与配对授权（v1）
 
 ## 元信息
-- 状态：active（契约 v1；本分支 `feat/remote-collaboration` 实现中）
-- 关联 Phase：跨网络协作（`feat/remote-collaboration`）
-- 最近更新：2026-12-26
+- 状态：active（契约 v1；已实现，含远程网关、MCP 代理桥、访客 `/portal` 与机主 `/remote`）
+- 关联 Phase：Phase 4 / Phase 4.5（跨网络协作）；Phase 4.9 安全与一致性复核
+- 最近更新：2026-12-29
 - 关联核心规格：[`docs/protocol/01-approval-engine.md`](01-approval-engine.md)
 - 关联实现：
-  - 客户端 / 本地 Profile / stdio 代理 / 配置与隧道助手：`src/clearlink/remote_client.py`（R2，本文件落地）
-  - 网关服务端 / CLI 子命令 / Token 与邀请存储：`feat/remote-collaboration` 并行实现（R1），**必须严格实现本规格端点契约**
-- 关联测试：`tests/test_remote_client.py`（R2，本地 mock 网关覆盖契约）
+  - 客户端 / 本地 Profile / stdio 代理 / 配置与隧道助手：`src/clearlink/remote_client.py`
+  - 网关服务端 / 访客门户 / CLI 子命令 / Token 与邀请存储：`src/clearlink/gateway.py`、`portal.py`、`remote_auth.py`、`cli.py`、`mcp_server.py`
+- 关联测试：`tests/test_remote_client.py`、`tests/test_remote_gateway.py`、`tests/test_remote_e2e.py`、`tests/test_join_requests.py`、`tests/test_portal.py`（本地 mock 网关与回环集成覆盖契约）
 - 面向真人的操作指南：[`docs/remote-collaboration.md`](../remote-collaboration.md)
 - 依赖约束：仅 Python 3.10+ 标准库（核心、客户端与测试零第三方依赖）
 
@@ -144,6 +144,8 @@ python scripts\clearlink.py invite create --user bob --url https://<网关URL> -
 | 邀请侧 `code_hash` / `used_at` / `expires_at` | 邀请码同样只存哈希，一次性消费 |
 
 补充要求：
+- **禁止绑定既有高权账号**：`create_invite` 与 `decide_join_request` 均禁止将访客绑定到既有 `owner` / `admin` 账号（以及审批人或更高权限/密级账号）；目标账号已存在且为普通成员时保持其原有角色/密级/显示名，不降权也不覆盖（需使用新的协作账号 ID）。
+- **Token 吊销权限**：`revoke_token` 仅允许该 Token 的创建者、Token 绑定用户本人或 `admin` 执行；其他角色（含普通 `owner`）一律 `PermissionDeniedError`。
 - **禁止**在审计详情、日志、错误响应、`/api/whoami` 响应中返回明文 Token；`/api/whoami` 只返回 `token_id`。
 - 签发新 Token 时不得复用旧 Token；吊销后不可恢复，只能重新 `pair/claim`。
 - 网关实现应把 `pair_claimed`、`pair_claim_failed`、`token_issued`、`token_revoked`、`remote_mcp_call`（仅工具名/状态，不含参数原文）等事件写入审计链；具体事件名以 R1 实现为准，但不得包含明文 Token/配对码。
@@ -189,7 +191,8 @@ PENDING ──approve(owner/admin)──▶ APPROVED ──claim(claim_secret �
 - `decide_join_request(actor_id, request_id, decision, *, user_id=None, role="member", clearance="AMBER", token_ttl_seconds=2592000, note="", now=None)`：
   - 仅 `owner`/`admin` 可审批；普通成员 `PermissionDeniedError`，不存在操作者 `AuthenticationError`，不存在申请 `NotFoundError`，非 `PENDING` 状态 `InvalidStateError`；
   - 批准仅允许 `role ∈ {"member","owner"}`（**禁止通过敲门直接授予 `admin`**），`clearance` 经 `normalize_zone`，`token_ttl_seconds` 必须在 60 秒~365 天；
-  - 批准绑定用户优先级：显式 `user_id` 覆盖 > 申请 `requested_user_id` > 领取时自动生成 `guest_<8位hex>`；若目标用户已存在，**保持其原有角色/密级/显示名，不降权也不覆盖**；不存在时在领取阶段按批准参数创建。
+  - **禁止绑定既有 `owner` / `admin` 账号**：目标用户已存在且为 `admin`、审批人本人或现有权限/密级高于批准参数时直接拒绝；
+  - 批准绑定用户优先级：显式 `user_id` 覆盖 > 申请 `requested_user_id` > 领取时自动生成 `guest_<8位hex>`；若目标用户为既有普通成员，**保持其原有角色/密级/显示名，不降权也不覆盖**；不存在时在领取阶段按批准参数创建。
 - `check_and_claim_join_request(request_id, claim_secret, *, claim=True, label="", now=None)`：
   - 不存在申请或凭证不匹配统一抛 `AuthenticationError("建联申请凭证无效")`（防枚举/防冒领，消息不回显凭据）；
   - `PENDING`/`APPROVED` 惰性检查 `expires_at`，过期置 `EXPIRED`；
@@ -321,9 +324,10 @@ PENDING ──approve(owner/admin)──▶ APPROVED ──claim(claim_secret �
 - 工具清单与语义必须与本地 `mcp_server.TOOL_DEFINITIONS` 保持一致（15 个工具），不新增旁路审批工具；工具错误沿用 `isError=true` + 安全 JSON 文本。
 
 ### R4.7 限流、配额与传输要求
-- `/pair/claim`：每源 IP 建议 10 次/分钟（失败尝试计入更严格桶），连续失败指数退避；触发返回 `429`。
-- `/api/whoami`：每 Token 建议 60 次/分钟。
-- `/mcp`：每 Token 建议 120 次/分钟（突发 ≤ 20）；请求体 ≤ 1 MiB；单次工具调用受核心服务上限约束。
+- `/pair/claim` 与 `/pair/request`：每源 IP 默认 10 次/分钟（失败尝试计入更严格桶），连续失败指数退避；触发返回 `429` 并带 `Retry-After`。
+- `/pair/status`：每源 IP 默认 60 次/分钟；鉴权失败默认每源 IP 20 次/分钟。
+- `/api/whoami`：**按 Token 限流 60 次/分钟**（契约）。
+- `/mcp`：**按 Token 限流 120 次/分钟**（契约）；请求体 ≤ 1 MiB；单次工具调用受核心服务上限约束。
 - 网关默认监听 `127.0.0.1`（供本机隧道转发）。绑定非回环地址时：
   - 纯 HTTP 必须由机主显式传 `--allow-insecure-http`（仅限可信局域网临时测试）；
   - 推荐使用 `--tls-cert <fullchain.pem> --tls-key <privkey.pem>` 启用原生 HTTPS；
@@ -436,26 +440,30 @@ stdin 每行一个 JSON-RPC 2.0 对象（UTF-8）
   2. Web `/grants` 吊销已签发授权 → 使尚未过期的 grant 立即失效/不可兑换（并遵循原吊销与通行模式联动规则）。
 - 网关端与桥接端都不能在配置、日志或错误中输出明文 Token 或配对码。
 
-## R9 — 验证与已知边界
+## R9 — 接口契约、安全边界与限流契约
 
-### R9.1 R2 已实现并验证
-- 验证命令：
-  - `python -m unittest discover -s tests -p test_remote_client.py -v` → 35 tests OK（exit 0）
-  - `python -m compileall -q src/clearlink/remote_client.py tests/test_remote_client.py` → exit 0
-- 覆盖范围（`tests/test_remote_client.py`，本地随机端口 `ThreadingHTTPServer` mock 网关 + 临时目录）：
-  - `validate_gateway_url`：HTTPS 规范化、公网/局域网 `http://` 默认拒绝、`allow_insecure_http=True` 放行、本机回环 `http://` 放行、`user:pass@` / 空白 / 非法协议 / 查询串 / 路径穿越拒绝；
-  - `parse_invite`：合法邀请（含 percent-encoding、本机 http）与缺参数/错版本/重复参数/未知参数/非 HTTPS 公网地址拒绝；
-  - 客户端：`healthz`（无鉴权）、`claim_invite`（无鉴权 + 本地格式校验 + HTTP 401 文案精确提示“配对邀请码无效、已使用或已过期”且脱敏回显 Token）、`whoami` / `mcp_call`（Bearer + 202 返回 `None` + 401/403/429/5xx/非法 JSON 错误映射 + 恶意回显 Token 脱敏）、3xx 跨源重定向不跟随且 Token 不泄露、连接失败/超时安全错误、`ssl.create_default_context(cafile=...)` 调用、`repr` 隐藏 Token、响应大小上限；
-  - Profile：别名规范化与路径穿越拒绝、`save/load/list` 原子与权限（POSIX 0644→0600 校验）、`list_profiles` 不含明文 Token、损坏条目跳过、`--token-file` 直接路径加载；
-  - `run_remote_mcp_stdio`：`initialize` / `tools/list` / `tools/call` 转发、`notifications/initialized`（202）与任意通知不回写、网关误回 200 也不回写、非法 JSON `-32700`、非法结构 `-32600`、401/403 → `-32001`、网络失败/429/5xx/3xx/非 JSON → `-32002`、循环继续且 EOF 返回 0、stdout/stderr 均不含明文 Token；
-  - 配置与隧道：OpenCode / WorkBuddy 配置仅含 `--profile <alias>` 或 `--token-file <path>` 且不含 Token、缺失 Profile / 非法服务名报错、`detect_network_hints` 有/无工具与局域网地址/无地址场景、端口校验、真实环境安全返回。
+### R9.1 稳定契约（与实现解耦，不写入历史测试数量）
+- **传输与协议契约**：非本机回环地址的明文 `http://` 在网关与客户端两侧默认拒绝；客户端强制校验证书链与主机名且不提供关闭校验选项；拒绝所有 3xx 重定向、禁用环境 HTTP 代理直连、默认 30 秒超时与 16 MiB 响应上限；网关请求体上限 1 MiB。
+- **凭据与哈希契约**：网关只保存 `cltok_` Token、`clpair_` 配对码与 `clsec_` 领取凭据的 SHA-256 哈希并使用 `hmac.compare_digest` 比较；明文 Token 仅存于合作方本机 Profile 文件（目录 `0700`、文件尽力 `0600`）；生成的 MCP 配置只引用 `--profile` 或 `--token-file`，绝不含明文 Token 或配对码。
+- **建联与账号边界契约**：
+  - `create_invite` 与 `decide_join_request` 均禁止绑定既有 `owner` / `admin` 账号（亦禁止绑定审批人本人或高于批准权限的账号）；敲门批准角色仅允许 `member` 或 `owner`。
+  - `revoke_token` 仅允许该 Token 的创建者、Token 绑定用户本人或 `admin` 执行。
+  - 网关不保存明文凭据；审计、错误、日志、`/api/whoami` 与 `/portal` 页面/URL 均不回显任何明文凭据。
+- **限流契约**：
+  - `/pair/claim` 与 `/pair/request`：按源 IP 10 次/分钟（`--pair-rate-limit` 可调，`0` 为不限流）；
+  - `/pair/status`：按源 IP 60 次/分钟；
+  - 鉴权失败：按源 IP 20 次/分钟；
+  - `/api/whoami`：**按 Token 60 次/分钟**；
+  - `/mcp`：**按 Token 120 次/分钟**；
+  - 超限统一返回 `429` 并带 `Retry-After`。
+- **MCP 代理契约**：`scripts/run_mcp.py --profile/--token-file` 逐行透传 JSON-RPC 2.0；`notifications/initialized` 等通知不写 stdout；401/403 → `-32001`；网络/限流/5xx/3xx/非 JSON/响应过大 → `-32002`；stdout/stderr 永不含明文 Token。
+- **HTTP 端点契约**：`GET /healthz`、`GET /api/whoami`、`POST /pair/claim`、`POST /pair/request`、`POST /pair/status`、`POST /mcp`（15 个标准 MCP 工具）、`/portal*` 与机主 `/remote` 路由均按 R4/R10 执行；具体 CLI 参数以 `src/clearlink/cli.py` 为准。
 
-### R9.2 明确边界与待集成验证
-- **R2 单元测试使用本地 mock 网关验证契约，没有在本分支冒充“真实 `serve-gateway` CLI + cloudflared/Tailscale 跨公网”联调**；真实双机/公网/隧道/原生 TLS 端到端验收仍需按 `docs/remote-collaboration.md` 场景 A/B/C 执行并记录证据。
-- 本会话补充执行过一次本地回环集成冒烟（临时目录 + 随机端口，直接启动当前分支已落盘的 `clearlink.gateway.make_gateway_server` 与 `RemoteAuthStore`，不改写 R1 文件）：`parse_invite` → `claim_invite` → `whoami` → `initialize` / `notifications/initialized`（202 带体被客户端忽略） / `tools/list`（15 个工具） → `run_remote_mcp_stdio` 转发 `ping` → `revoke_token` 后 `whoami` 报 `RemoteAuthError`（HTTP 401，错误文本不含明文 Token）全部通过（exit 0）。这**不是**公网隧道/原生 TLS 双机验收。
-- 远程网关服务端（HTTP/TLS 监听、配对邀请存储、Token 哈希存储、限流、CLI `serve-gateway` / `invite create --user <合作方ID>` / `invite list|revoke` / `join` / `token list|revoke` / `profiles`、`run_mcp.py` 的 `--profile`/`--token-file` 入口）由 R1 在同一分支实现（均已落盘）；本文件冻结契约，参数以 `src/clearlink/cli.py` 为准。
+### R9.2 明确边界与待环境验证
+- 自动化测试与本地回环集成覆盖端点契约、凭据脱敏、限流与吊销；**真实双机/公网/隧道（`cloudflared` / Tailscale Funnel / Tailscale Serve）/原生 TLS 端到端验收仍需按 `docs/remote-collaboration.md` 场景 A/B/C 在真实环境执行并记录证据**。
+- 门户 `/portal` 与机主 `/remote` 已按 R10 实现；`/portal` 不提供审批与策略修改，所有业务动作复用同一 `ClearLinkService`。
 - 不提供：OAuth2/OIDC/mTLS 身份联邦、网关集群/高可用、多租户配额计费、自动续期/刷新 Token、组织级目录同步、对公网快速隧道 SLA 保障。
-- 不改变 `main` 分支单机演示行为；未合并前两分支独立运行、互不修改对方文件。
+- 与单机演示共用同一核心服务与规格；远程访问不改变 `docs/protocol/01-approval-engine.md` 定义的三区、审批、授权与审计语义。
 
 ## R10 — 访客门户 `/portal*` 与机主 `/remote` 路由及安全护栏
 
@@ -516,3 +524,4 @@ stdin 每行一个 JSON-RPC 2.0 对象（UTF-8）
 | --- | --- | --- |
 | 2026-12-26 | ADDED | 初始 v1 规格：跨网架构与威胁模型、邀请 URI/配对与 Token 哈希存储、四端点 HTTP 契约与限流、MCP stdio↔HTTPS 代理错误码表、客户端传输护栏、配置与隧道助手、R2 验证证据与待集成边界 |
 | 2026-12-26 | ADDED | P4：补全 `join_requests` 数据表与状态机、`POST /pair/request` / `POST /pair/status` 端点、访客 `/portal*` 与机主 `/remote` 路由及安全护栏、CLI `knock`/`knock-claim`/`knock-list`/`knock-approve`/`knock-deny` 主动敲门命令族规格 |
+| 2026-12-29 | CHANGED | 修正过时“实现中”状态为已实现；R9 清理写死的历史测试数量，收敛为接口契约、安全边界与限流契约（`/api/whoami` 60/min、`/mcp` 120/min 按 Token 限流；`create_invite`/`decide_join_request` 禁止绑定既有 `owner`/`admin`；`revoke_token` 仅创建者/本人/admin） | 消除规格-源码漂移（Phase 4.9 T49-4） |

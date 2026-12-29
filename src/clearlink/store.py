@@ -12,12 +12,66 @@ import os
 import secrets
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from . import models
 from .errors import NotFoundError, ValidationError
+
+# 进程内已初始化数据库缓存与串行锁：按解析后的绝对路径记录文件身份，避免每请求重复全量 DDL
+_DB_INIT_LOCK = threading.RLock()
+_INITIALIZED_DBS: Dict[str, Tuple[int, int, int]] = {}
+
+# 审计锚点跨进程文件锁的进程内线程锁注册表（同一进程多线程也要互斥）
+_ANCHOR_THREAD_LOCKS_GUARD = threading.Lock()
+_ANCHOR_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _db_identity(db_path: str) -> Optional[Tuple[int, int, int]]:
+    """返回数据库文件的稳定身份（设备号 + inode + 创建时间）；失败返回 None。"""
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return None
+    # Windows 上 st_ctime_ns 表示创建时间；POSIX 上优先 birthtime，缺失则用 0（inode 已足够识别重建）
+    birth = getattr(st, "st_birthtime_ns", None)
+    if birth is None and os.name == "nt":
+        birth = st.st_ctime_ns
+    return (int(st.st_dev), int(st.st_ino), int(birth or 0))
+
+
+def _get_anchor_thread_lock(key: str) -> threading.RLock:
+    with _ANCHOR_THREAD_LOCKS_GUARD:
+        lock = _ANCHOR_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ANCHOR_THREAD_LOCKS[key] = lock
+        return lock
+
+
+def cleanup_audit_anchor_files(db_path: str | Path) -> None:
+    """显式清理数据库对应的锚点、文件锁与残余临时锚点（供 --reset 重建库使用）。"""
+    db_text = str(db_path)
+    db_file = Path(db_text)
+    candidates = [
+        Path(db_text + ".audit_anchor.json"),
+        Path(db_text + ".audit_anchor.lock"),
+        Path(db_text + ".audit_anchor.json.tmp"),
+    ]
+    parent = db_file.parent
+    if parent.is_dir():
+        pattern = db_file.name + ".audit_anchor*.tmp"
+        try:
+            candidates.extend(parent.glob(pattern))
+        except OSError:
+            pass
+    for target in candidates:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            raise
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -33,6 +87,7 @@ CREATE TABLE IF NOT EXISTS access_policies (
     owner_id TEXT PRIMARY KEY,
     amber_mode TEXT NOT NULL DEFAULT 'approval' CHECK(amber_mode IN ('approval','passthrough')),
     red_mode TEXT NOT NULL DEFAULT 'company' CHECK(red_mode IN ('company','manual','passthrough')),
+    expires_at TEXT,
     updated_at TEXT NOT NULL,
     updated_by TEXT NOT NULL,
     FOREIGN KEY(owner_id) REFERENCES users(id)
@@ -99,6 +154,7 @@ CREATE TABLE IF NOT EXISTS grants (
     owner_id TEXT NOT NULL,
     zone TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL,
+    pin_content_hash INTEGER NOT NULL DEFAULT 0,
     content_hash TEXT NOT NULL,
     issued_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
@@ -145,59 +201,122 @@ CREATE INDEX IF NOT EXISTS idx_requests_requester ON approval_requests(requester
 CREATE INDEX IF NOT EXISTS idx_items_request ON approval_items(request_id);
 CREATE INDEX IF NOT EXISTS idx_grants_recipient ON grants(recipient_id);
 CREATE INDEX IF NOT EXISTS idx_grants_owner ON grants(owner_id);
+CREATE INDEX IF NOT EXISTS idx_grants_status_expires ON grants(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_grants_owner_status ON grants(owner_id, status);
+CREATE INDEX IF NOT EXISTS idx_grants_recipient_resource ON grants(recipient_id, resource_id);
+CREATE INDEX IF NOT EXISTS idx_requests_status_expires ON approval_requests(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_items_resource_status ON approval_items(resource_id, status);
 CREATE INDEX IF NOT EXISTS idx_notifications_recipient_read ON notifications(recipient_id, is_read, created_at);
 """
+
+_EXTRA_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_grants_status_expires ON grants(status, expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_grants_owner_status ON grants(owner_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_grants_recipient_resource ON grants(recipient_id, resource_id)",
+    "CREATE INDEX IF NOT EXISTS idx_requests_status_expires ON approval_requests(status, expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_items_resource_status ON approval_items(resource_id, status)",
+)
 
 
 class Store:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = str(db_path)
+        self._resolved_db_path = self.db_path
         if self.db_path != ":memory:":
-            Path(self.db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+            resolved = Path(self.db_path).expanduser().resolve()
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            self._resolved_db_path = str(resolved)
         self._lock = threading.RLock()
         self._tx_depth = 0
         self.conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.execute("PRAGMA busy_timeout = 5000")
+        self.conn.execute("PRAGMA busy_timeout = 30000")
         if self.db_path != ":memory:":
             try:
                 self.conn.execute("PRAGMA journal_mode = WAL")
             except sqlite3.DatabaseError:
                 pass
-        self.conn.executescript(_SCHEMA)
-        self._migrate_schema()
+        self._ensure_schema_initialized()
         self._anchor_enabled = self.db_path != ":memory:"
         if self._anchor_enabled:
             self._audit_key_path = Path(self.db_path + ".audit_key")
             self._audit_anchor_path = Path(self.db_path + ".audit_anchor.json")
+            self._audit_anchor_lock_path: Optional[Path] = Path(
+                self.db_path + ".audit_anchor.lock"
+            )
         else:
             self._audit_key_path = None
             self._audit_anchor_path = None
+            self._audit_anchor_lock_path = None
         self._audit_key = self._load_or_create_audit_key()
 
+    def _ensure_schema_initialized(self) -> None:
+        """按数据库文件身份缓存建表结果，文件被删除/重建时自动重新初始化。"""
+        if self.db_path == ":memory:":
+            self.conn.executescript(_SCHEMA)
+            self._migrate_schema()
+            return
+        cache_key = os.path.normcase(self._resolved_db_path)
+        with _DB_INIT_LOCK:
+            identity = _db_identity(self._resolved_db_path)
+            cached = _INITIALIZED_DBS.get(cache_key)
+            if cached is not None and identity is not None and cached == identity:
+                # 轻查询兜底：确认核心表仍存在（防止同 inode 文件被外部清空重建）
+                try:
+                    row = self.conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_events' LIMIT 1"
+                    ).fetchone()
+                except sqlite3.DatabaseError:
+                    row = None
+                if row is not None:
+                    return
+            self.conn.executescript(_SCHEMA)
+            self._migrate_schema()
+            identity_after = _db_identity(self._resolved_db_path)
+            if identity_after is not None:
+                _INITIALIZED_DBS[cache_key] = identity_after
+
     def _migrate_schema(self) -> None:
-        """无损迁移旧 SQLite 数据库：按需为 grants 表补充新增列。"""
+        """无损迁移旧 SQLite 数据库：按需为 grants/access_policies 补充新增列并补齐索引。"""
+        # grants 表补列（含版本锁定标记）
         try:
             rows = self.conn.execute("PRAGMA table_info(grants)").fetchall()
         except sqlite3.DatabaseError:
-            return
+            rows = []
         existing = {str(row["name"]) for row in rows}
-        additions = (
+        grant_additions = (
             ("zone", "TEXT NOT NULL DEFAULT ''"),
+            ("pin_content_hash", "INTEGER NOT NULL DEFAULT 0"),
             ("revoked_at", "TEXT"),
             ("revoked_by", "TEXT"),
             ("revoke_reason", "TEXT NOT NULL DEFAULT ''"),
             ("redeem_count", "INTEGER NOT NULL DEFAULT 0"),
             ("last_redeemed_at", "TEXT"),
         )
-        for name, decl in additions:
+        for name, decl in grant_additions:
             if name in existing:
                 continue
             try:
                 self.conn.execute(f"ALTER TABLE grants ADD COLUMN {name} {decl}")
             except sqlite3.OperationalError:
                 # 多连接并发启动时可能已被其他连接补列，忽略重复列错误
+                pass
+        # access_policies 表补列（通行模式自动过期时间）
+        try:
+            policy_rows = self.conn.execute("PRAGMA table_info(access_policies)").fetchall()
+        except sqlite3.DatabaseError:
+            policy_rows = []
+        policy_existing = {str(row["name"]) for row in policy_rows}
+        if policy_rows and "expires_at" not in policy_existing:
+            try:
+                self.conn.execute("ALTER TABLE access_policies ADD COLUMN expires_at TEXT")
+            except sqlite3.OperationalError:
+                pass
+        for statement in _EXTRA_INDEXES:
+            try:
+                self.conn.execute(statement)
+            except sqlite3.OperationalError:
                 pass
 
     def close(self) -> None:
@@ -209,35 +328,107 @@ class Store:
 
     # ------------------------------------------------------------ 审计锚点（DB 外 HMAC）
 
+    def _read_existing_audit_key(self) -> Optional[bytes]:
+        if self._audit_key_path is None:
+            return None
+        try:
+            if not self._audit_key_path.is_file():
+                return None
+            raw_bytes = self._audit_key_path.read_bytes()
+        except OSError:
+            return None
+        # 老的 32 字节原始密钥文件直接使用，避免随机首尾空白被 strip 误缩短
+        if len(raw_bytes) == 32:
+            return raw_bytes
+        stripped = raw_bytes.strip()
+        if len(stripped) >= 32:
+            return stripped[:64]
+        return None
+
+    def _repair_audit_key_under_lock(self) -> bytes:
+        """在跨线程/跨进程文件锁保护下修复 0~31 字节残缺密钥文件并返回统一密钥。"""
+        if self._audit_key_path is None:
+            return secrets.token_hex(32).encode("ascii")
+        with self._anchor_file_lock():
+            existing = self._read_existing_audit_key()
+            if existing is not None:
+                return existing
+            key = secrets.token_hex(32).encode("ascii")
+            tmp = Path(
+                f"{self._audit_key_path}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+            )
+            try:
+                with open(tmp, "wb") as handle:
+                    handle.write(key)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, self._audit_key_path)
+                try:
+                    os.chmod(self._audit_key_path, 0o600)
+                except OSError:
+                    pass
+            except OSError as exc:
+                raise ValidationError(
+                    f"审计密钥文件残缺且无法自动修复: {self._audit_key_path}"
+                ) from exc
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+            return key
+
     def _load_or_create_audit_key(self) -> bytes:
         env_key = os.environ.get("CLEARLINK_AUDIT_KEY", "")
         if env_key:
             return env_key.encode("utf-8")
         if not self._anchor_enabled or self._audit_key_path is None:
             return secrets.token_hex(32).encode("ascii")
-        try:
-            if self._audit_key_path.is_file():
-                raw_bytes = self._audit_key_path.read_bytes()
-                # 老的 32 字节原始密钥文件直接使用，避免随机首尾空白被 strip 误缩短
-                if len(raw_bytes) == 32:
-                    return raw_bytes
-                stripped = raw_bytes.strip()
-                if len(stripped) >= 32:
-                    return stripped[:64]
-        except OSError:
-            pass
-        # 新密钥使用 64 字节纯十六进制 ASCII，永不出现首尾空白问题
-        key = secrets.token_hex(32).encode("ascii")
-        try:
-            self._audit_key_path.write_bytes(key)
+        # 原子独占创建密钥文件：多线程/多进程首次启动只有一个能成功创建，
+        # 其他实例遇到 FileExistsError 后重试读取既有密钥，避免出现两把不同密钥。
+        for _ in range(40):
+            existing = self._read_existing_audit_key()
+            if existing is not None:
+                return existing
+            key = secrets.token_hex(32).encode("ascii")
             try:
-                os.chmod(self._audit_key_path, 0o600)
+                fd = os.open(
+                    str(self._audit_key_path),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+            except FileExistsError:
+                # 另一写入者已创建文件但可能尚未写完，短暂退避后重新读取
+                time.sleep(0.005)
+                continue
             except OSError:
-                pass
-        except OSError:
-            # 极端只读场景仍返回内存 key（anchor 校验会失败，但不阻断读）
-            return key
-        return key
+                # 极端只读场景仍返回内存 key（anchor 校验会失败，但不阻断读）
+                return key
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(key)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.chmod(self._audit_key_path, 0o600)
+                except OSError:
+                    pass
+            except OSError:
+                try:
+                    if self._audit_key_path.exists():
+                        self._audit_key_path.unlink()
+                except OSError:
+                    pass
+                return key
+            written = self._read_existing_audit_key()
+            return written if written is not None else key
+        # 文件存在但长期为 0~31 字节残缺内容：加锁显式修复，避免各自退回不同内存密钥
+        return self._repair_audit_key_under_lock()
 
     @staticmethod
     def _anchor_signature(key: bytes, count: int, head_hash: str) -> str:
@@ -255,34 +446,131 @@ class Store:
         except (OSError, ValueError):
             return None
 
+    @contextmanager
+    def _anchor_file_lock(self, timeout: float = 30.0) -> Iterator[None]:
+        """零依赖跨进程 + 跨线程文件锁，保护审计锚点读改写临界区。"""
+        if self._audit_anchor_lock_path is None:
+            yield
+            return
+        lock_path_str = os.path.normcase(
+            str(self._audit_anchor_lock_path.expanduser().resolve())
+        )
+        thread_lock = _get_anchor_thread_lock(lock_path_str)
+        deadline = time.monotonic() + timeout
+        with thread_lock:
+            handle = None
+            locked = False
+            try:
+                self._audit_anchor_lock_path.parent.mkdir(parents=True, exist_ok=True)
+                handle = open(self._audit_anchor_lock_path, "a+b")
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                while True:
+                    try:
+                        handle.seek(0)
+                        if os.name == "nt":
+                            import msvcrt
+
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("等待审计锚点文件锁超时")
+                        time.sleep(0.005)
+                yield
+            finally:
+                if locked and handle is not None:
+                    try:
+                        handle.seek(0)
+                        if os.name == "nt":
+                            import msvcrt
+
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+
     def _refresh_anchor(self) -> None:
         """在事务提交后刷新 DB 外的 HMAC 锚点（count + head_hash），用于检测截断/清空。"""
         if not self._anchor_enabled or self._audit_anchor_path is None:
             return
-        row = self.conn.execute("SELECT COUNT(*) AS c FROM audit_events").fetchone()
-        count = int(row["c"]) if row else 0
-        last = self.conn.execute("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1").fetchone()
-        head_hash = last["event_hash"] if last else "GENESIS"
-        anchor = {
-            "version": 1,
-            "count": count,
-            "head_hash": head_hash,
-            "hmac": self._anchor_signature(self._audit_key, count, head_hash),
-        }
-        tmp = self._audit_anchor_path.with_name(self._audit_anchor_path.name + ".tmp")
-        try:
-            tmp.write_text(models.canonical_json(anchor), encoding="utf-8")
-            os.replace(tmp, self._audit_anchor_path)
+        with self._anchor_file_lock():
+            # 单条查询读取同一快照下的 count 与链头，避免并发提交导致二者错配
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS c, "
+                "(SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1) AS head_hash "
+                "FROM audit_events"
+            ).fetchone()
+            count = int(row["c"]) if row else 0
+            head_hash = (row["head_hash"] if row and row["head_hash"] else "GENESIS")
+            # 持锁期间读取磁盘锚点：若已有锚点签名有效，绝不覆盖单调旧锚点或历史不一致的旧锚点
+            existing = self._read_anchor()
+            if existing is not None:
+                try:
+                    a_count = int(existing.get("count"))
+                    a_head = str(existing.get("head_hash"))
+                    a_hmac = str(existing.get("hmac"))
+                    expected_hmac = self._anchor_signature(self._audit_key, a_count, a_head)
+                    if hmac.compare_digest(a_hmac, expected_hmac):
+                        if a_count > count:
+                            # 磁盘锚点计数更大：绝不回退覆盖，保留以持续暴露截断/回滚
+                            return
+                        if a_count == count and a_head != head_hash:
+                            # 同计数但链头不同：说明尾部被删改或历史被替换，绝不覆盖洗白
+                            return
+                        if a_count > 0 and count > a_count:
+                            # 历史锚点位置事件哈希必须仍然一致，防止删尾后追加新事件绕过检查
+                            history_row = self.conn.execute(
+                                "SELECT event_hash FROM audit_events ORDER BY seq ASC LIMIT 1 OFFSET ?",
+                                (a_count - 1,),
+                            ).fetchone()
+                            if history_row is None or history_row["event_hash"] != a_head:
+                                return
+                except (TypeError, ValueError):
+                    pass
+            anchor = {
+                "version": 1,
+                "count": count,
+                "head_hash": head_hash,
+                "hmac": self._anchor_signature(self._audit_key, count, head_hash),
+            }
+            tmp = Path(
+                f"{self.db_path}.audit_anchor.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+            )
             try:
-                os.chmod(self._audit_anchor_path, 0o600)
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    handle.write(models.canonical_json(anchor))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, self._audit_anchor_path)
+                try:
+                    os.chmod(self._audit_anchor_path, 0o600)
+                except OSError:
+                    pass
             except OSError:
                 pass
-        except OSError:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------ 事务
 
@@ -364,11 +652,34 @@ class Store:
 
     # ------------------------------------------------------------ 访问策略（机主级通行模式）
 
-    def get_access_policy(self, owner_id: str) -> Optional[Dict[str, Any]]:
+    def get_access_policy(
+        self, owner_id: str, *, now: Optional[Any] = None
+    ) -> Optional[Dict[str, Any]]:
+        """读取机主访问策略；传入 now 时对已到期的通行模式做安全降级收敛。"""
         row = self.conn.execute(
             "SELECT * FROM access_policies WHERE owner_id=?", (owner_id,)
         ).fetchone()
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        policy = dict(row)
+        current = now if now is not None else models.utcnow()
+        expired = False
+        expires_raw = policy.get("expires_at")
+        if expires_raw:
+            try:
+                expires_at = models.parse_iso(expires_raw)
+            except ValidationError:
+                expires_at = None
+            if expires_at is not None and expires_at <= current:
+                expired = True
+        if expired:
+            # 通行模式到期后回退为安全默认策略，绝不再放行直读
+            if policy.get("amber_mode") == models.AMBER_MODE_PASSTHROUGH:
+                policy["amber_mode"] = models.AMBER_MODE_APPROVAL
+            if policy.get("red_mode") == models.RED_MODE_PASSTHROUGH:
+                policy["red_mode"] = models.RED_MODE_COMPANY
+        policy["expired"] = expired
+        return policy
 
     def set_access_policy(
         self,
@@ -376,6 +687,7 @@ class Store:
         *,
         amber_mode: str,
         red_mode: str,
+        expires_at: Optional[str] = None,
         updated_by: Optional[str] = None,
         updated_at: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -383,14 +695,15 @@ class Store:
         actor = updated_by or owner_id
         with self.transaction():
             self.conn.execute(
-                """INSERT INTO access_policies(owner_id, amber_mode, red_mode, updated_at, updated_by)
-                   VALUES (?,?,?,?,?)
+                """INSERT INTO access_policies(owner_id, amber_mode, red_mode, expires_at, updated_at, updated_by)
+                   VALUES (?,?,?,?,?,?)
                    ON CONFLICT(owner_id) DO UPDATE SET
                      amber_mode=excluded.amber_mode,
                      red_mode=excluded.red_mode,
+                     expires_at=excluded.expires_at,
                      updated_at=excluded.updated_at,
                      updated_by=excluded.updated_by""",
-                (owner_id, amber_mode, red_mode, ts, actor),
+                (owner_id, amber_mode, red_mode, expires_at, ts, actor),
             )
         policy = self.get_access_policy(owner_id)
         if policy is None:  # pragma: no cover - 防御性
@@ -530,6 +843,22 @@ class Store:
             )
         return self.get_resource(resource_id)  # type: ignore[return-value]
 
+    def update_resource_zone(
+        self, resource_id: str, zone: str, updated_at: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """仅更新资源分区与更新时间，保持正文/哈希/Wiki 等字段不变。"""
+        existing = self.get_resource(resource_id)
+        if existing is None:
+            raise NotFoundError(f"资源不存在: {resource_id}")
+        normalized_zone = models.normalize_zone(zone)
+        ts = updated_at or models.iso()
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE resources SET zone=?, updated_at=? WHERE id=?",
+                (normalized_zone, ts, resource_id),
+            )
+        return self.get_resource(resource_id)  # type: ignore[return-value]
+
     # ------------------------------------------------------------ 审批申请 / 条目
 
     @staticmethod
@@ -634,8 +963,9 @@ class Store:
         return req
 
     def get_items_for_request(self, request_id: str) -> List[Dict[str, Any]]:
+        # 按插入顺序（rowid）返回，保持提交时的批量条目顺序，避免随机 item_id 字典序重排
         rows = self.conn.execute(
-            "SELECT * FROM approval_items WHERE request_id=? ORDER BY id", (request_id,)
+            "SELECT * FROM approval_items WHERE request_id=? ORDER BY rowid ASC", (request_id,)
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -668,7 +998,8 @@ class Store:
 
     def list_pending_items(self) -> List[Dict[str, Any]]:
         rows = self.conn.execute(
-            "SELECT * FROM approval_items WHERE status=? ORDER BY request_id, id", (models.ITEM_PENDING,)
+            "SELECT * FROM approval_items WHERE status=? ORDER BY request_id, rowid ASC",
+            (models.ITEM_PENDING,),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -684,10 +1015,11 @@ class Store:
         with self.transaction():
             self.conn.execute(
                 """INSERT INTO grants
-                (id, request_id, item_id, resource_id, recipient_id, owner_id, zone, mode, content_hash,
-                 issued_at, expires_at, uses_left, status, policy_version, approval_note,
-                 revoked_at, revoked_by, revoke_reason, redeem_count, last_redeemed_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (id, request_id, item_id, resource_id, recipient_id, owner_id, zone, mode,
+                 pin_content_hash, content_hash, issued_at, expires_at, uses_left, status,
+                 policy_version, approval_note, revoked_at, revoked_by, revoke_reason,
+                 redeem_count, last_redeemed_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     grant["id"],
                     grant["request_id"],
@@ -697,6 +1029,7 @@ class Store:
                     grant["owner_id"],
                     grant.get("zone") or "",
                     grant["mode"],
+                    int(bool(grant.get("pin_content_hash"))),
                     grant["content_hash"],
                     grant["issued_at"],
                     grant["expires_at"],
@@ -728,6 +1061,7 @@ class Store:
             "revoke_reason",
             "redeem_count",
             "last_redeemed_at",
+            "pin_content_hash",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:

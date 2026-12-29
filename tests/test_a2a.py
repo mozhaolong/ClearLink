@@ -1,5 +1,7 @@
 import _bootstrap  # noqa: F401
 
+import contextlib
+import io
 import json
 import threading
 import unittest
@@ -8,7 +10,7 @@ import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
 from clearlink import __version__, a2a
-from clearlink.errors import AuthenticationError
+from clearlink.errors import AuthenticationError, ValidationError
 from helpers import DemoTestCase
 
 # 种子数据里的原文敏感值（虚构演示数据）；任何 A2A 响应/错误都不得包含
@@ -185,6 +187,43 @@ class AgentCardTests(A2ATestCase):
     def test_make_server_rejects_unknown_user(self):
         with self.assertRaises(AuthenticationError):
             a2a.make_server(self.store, "nobody", port=0)
+
+    def test_non_loopback_host_rejected_without_explicit_opt_in(self) -> None:
+        expected_phrase = "A2A 桥仅用于本地实验演示，未提供认证/TLS"
+        for host in ("0.0.0.0", "192.168.1.10", "::", "example.com"):
+            with self.subTest(host=host):
+                with self.assertRaises(ValidationError) as ctx:
+                    a2a.make_server(self.store, "bob", host=host, port=0)
+                self.assertIn(expected_phrase, str(ctx.exception.message))
+                self.assertIn("--allow-insecure-http", str(ctx.exception.message))
+
+        # 显式传入 allow_insecure_http=True 后才允许非回环监听
+        server = a2a.make_server(
+            self.store, "bob", host="0.0.0.0", port=0, allow_insecure_http=True
+        )
+        try:
+            self.assertGreater(int(server.server_address[1]), 0)
+        finally:
+            server.server_close()
+
+        # CLI 入口同样拒绝，且给出清晰安全提示、返回非 0
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc = a2a.main(
+                [
+                    "--user",
+                    "bob",
+                    "--host",
+                    "0.0.0.0",
+                    "--port",
+                    "0",
+                    "--db",
+                    str(self.store.db_path),
+                ]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn(expected_phrase, stderr_buf.getvalue())
+        self.assertIn("--allow-insecure-http", stderr_buf.getvalue())
 
     def test_unknown_routes_and_server_stops_cleanly(self):
         server, thread, base = self._start_server("bob")
@@ -683,6 +722,9 @@ class CliParserTests(unittest.TestCase):
         self.assertEqual(defaults.port, 8080)
         self.assertIsNone(defaults.db)
         self.assertIsNone(defaults.home)
+        self.assertFalse(defaults.allow_insecure_http)
+        insecure = parser.parse_args(["--allow-insecure-http"])
+        self.assertTrue(insecure.allow_insecure_http)
 
 
 if __name__ == "__main__":

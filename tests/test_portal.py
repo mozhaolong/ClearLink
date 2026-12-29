@@ -189,6 +189,7 @@ class PortalGatewayTestCase(unittest.TestCase):
             db_path=self.db_path,
             clock=self.clock,
             pair_rate_limit=0,
+            access_log=False,
         )
         self.port = int(self.server.server_address[1])
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -224,6 +225,7 @@ class PortalGatewayTestCase(unittest.TestCase):
             "db_path": self.db_path,
             "clock": self.clock,
             "pair_rate_limit": pair_rate_limit,
+            "access_log": False,
         }
         if status_rate_limit is not None:
             kwargs["status_rate_limit"] = status_rate_limit
@@ -562,7 +564,7 @@ class PortalGatewayTestCase(unittest.TestCase):
         self.assertEqual(still_writable.status, 200, msg=still_writable.text)
 
     def test_reverse_proxy_client_ip_buckets_and_invalid_header_fallback(self) -> None:
-        # 回环反代下：CF-Connecting-IP 优先生效，不同客户端独立计数
+        # 回环反代下：默认规范 XFF 右向左解析优先于 CF-Connecting-IP，不同客户端独立计数
         client, _port = self._start_extra_server(pair_rate_limit=2)
         headers_a = {
             "CF-Connecting-IP": "198.51.100.10",
@@ -580,28 +582,28 @@ class PortalGatewayTestCase(unittest.TestCase):
                 },
             )
             self.assertEqual(resp.status, 200, msg=resp.text)
-        # 更换 XFF 但保持同一 CF-Connecting-IP：仍命中已打满的桶 -> 429（证明优先取 CF 头）
+        # 更换 CF 但保持同一 XFF：仍命中已打满的桶 -> 429（证明默认优先取 XFF 链）
         resp = client.request(
             "POST",
             "/pair/request",
             headers={
-                "CF-Connecting-IP": "198.51.100.10",
-                "X-Forwarded-For": "203.0.113.99",
+                "CF-Connecting-IP": "198.51.100.99",
+                "X-Forwarded-For": "203.0.113.10",
             },
             json_body={
                 "requester_name": "反代客户端A超限",
-                "purpose": "验证 CF-Connecting-IP 优先级",
+                "purpose": "验证规范 XFF 优先级",
                 "requested_user_id": "remote-a-over",
             },
         )
         self.assertEqual(resp.status, 429, msg=resp.text)
-        # 客户端 B 使用不同 CF-Connecting-IP：独立计数仍可 200
+        # 客户端 B 使用不同 XFF（即使 CF 与 A 相同）：独立计数仍可 200
         resp_b = client.request(
             "POST",
             "/pair/request",
             headers={
-                "CF-Connecting-IP": "198.51.100.20",
-                "X-Forwarded-For": "203.0.113.10",
+                "CF-Connecting-IP": "198.51.100.10",
+                "X-Forwarded-For": "203.0.113.20",
             },
             json_body={
                 "requester_name": "反代客户端B",
@@ -611,8 +613,8 @@ class PortalGatewayTestCase(unittest.TestCase):
         )
         self.assertEqual(resp_b.status, 200, msg=resp_b.text)
 
-        # X-Forwarded-For 取第一段分桶：两个不同来源互不干扰
-        xff_headers_c = {"X-Forwarded-For": "203.0.113.30, 10.0.0.1"}
+        # 多段 XFF 右向左跳过受信回环代理：取最近非受信客户端分桶，互不干扰
+        xff_headers_c = {"X-Forwarded-For": "203.0.113.30, 127.0.0.1"}
         for index in range(2):
             resp = client.request(
                 "POST",
@@ -620,7 +622,7 @@ class PortalGatewayTestCase(unittest.TestCase):
                 headers=xff_headers_c,
                 json_body={
                     "requester_name": f"XFF客户端C{index}",
-                    "purpose": "验证 XFF 第一段独立计数",
+                    "purpose": "验证跳过受信代理后的客户端独立计数",
                     "requested_user_id": f"remote-c-{index}",
                 },
             )
@@ -628,10 +630,10 @@ class PortalGatewayTestCase(unittest.TestCase):
         resp_c_limit = client.request(
             "POST",
             "/pair/request",
-            headers={"X-Forwarded-For": "203.0.113.30, 10.0.0.2"},
+            headers={"X-Forwarded-For": "203.0.113.30, 127.0.0.2"},
             json_body={
                 "requester_name": "XFF客户端C超限",
-                "purpose": "验证 XFF 第一段作为限流键",
+                "purpose": "验证跳过可信回环代理后同一客户端命中限流",
                 "requested_user_id": "remote-c-over",
             },
         )
@@ -654,7 +656,7 @@ class PortalGatewayTestCase(unittest.TestCase):
         )
         statuses = []
         for index, bad_value in enumerate(
-            ["not-an-ip", "999.999.999.999", "garbage, 203.0.113.5"]
+            ["not-an-ip", "999.999.999.999", "garbage, not-an-ip"]
         ):
             resp = fallback_client.request(
                 "POST",
@@ -768,7 +770,13 @@ class PortalGatewayTestCase(unittest.TestCase):
         self.assertIn("PENDING", resp.text)
         self.assertIn(join_id, resp.text)
         self.assertNotIn(join_secret, resp.text)
-        self.assertNotIn("csrf_token", resp.text)
+        # 新增取消敲门表单：携带 CSRF 令牌（与 Cookie 一致）与当前申请编号
+        self.assertIn('action="/portal/knock-cancel"', resp.text)
+        self.assertIn('name="csrf_token"', resp.text)
+        self.assertEqual(
+            self._csrf_from_html(resp.text),
+            client.jar.get("clearlink_portal_csrf"),
+        )
 
         # 3) 机主批准
         decided = self.auth.decide_join_request(
@@ -935,19 +943,43 @@ class PortalGatewayTestCase(unittest.TestCase):
         self.assertIn(grant_id, resp.text)
         self._assert_no_raw_sensitive(resp.text, msg="批准后申请列表")
 
-        # 11) 凭 grant 兑换原文全文
+        # 11) 凭 grant 兑换原文全文：PRG 303 跳转独立阅读页（刷新不重提 POST）
         resp = self._post_form(client, "/portal/redeem", {"grant_id": grant_id})
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(resp.headers.get("location"), f"/portal/read/{grant_id}")
+        read_path = resp.headers.get("location") or ""
+        resp = client.request("GET", read_path)
         self.assertEqual(resp.status, 200, msg=resp.text[:500])
         self._assert_html_security_headers(resp)
         self.assertIn("授权读取", resp.text)
         self.assertIn("已通过机主批准并凭授权读取原文", resp.text)
         self.assertIn(grant_id, resp.text)
+        self.assertIn("下载文件", resp.text)
+        self.assertIn(f"/portal/download/{grant_id}", resp.text)
+        self.assertIn("返回我的申请", resp.text)
+        self.assertIn("返回工作台", resp.text)
         self.assertIn("8.5 折", resp.text)
         self.assertIn("zhangwei@example.com", resp.text)
         self.assertIn("服务器采购 12 万元", resp.text)
         self.assertIn("sk-demo-1234567890abcdef", resp.text)
+        # 刷新阅读页 GET 不再弹出重提 POST 表单确认
+        refresh_resp = client.request("GET", read_path)
+        self.assertEqual(refresh_resp.status, 200, msg=refresh_resp.text[:500])
+        self.assertIn("8.5 折", refresh_resp.text)
+        # 原生文件下载
+        download = client.request("GET", f"/portal/download/{grant_id}")
+        self.assertEqual(download.status, 200, msg=download.text[:500])
+        disposition = download.headers.get("content-disposition", "")
+        self.assertIn("attachment", disposition)
+        self.assertIn("filename=", disposition)
+        self.assertEqual(
+            download.headers.get("content-type"), "text/plain; charset=utf-8"
+        )
+        self.assertEqual(download.headers.get("x-content-type-options"), "nosniff")
+        self.assertIn("8.5 折", download.text)
+        self.assertNotIn("<html", download.text.lower())
 
-        # 12) 机主吊销 grant 后再次兑换被拒
+        # 12) 机主吊销 grant 后再次兑换/阅读/下载被拒
         revoked_grant = alice_service.revoke_grant(grant_id, reason="跨网络协作结束")
         self.assertEqual(revoked_grant["status"], "REVOKED")
         resp = self._post_form(client, "/portal/redeem", {"grant_id": grant_id})
@@ -957,6 +989,14 @@ class PortalGatewayTestCase(unittest.TestCase):
         self.assertIn("GRANT_INVALID", resp.text)
         self.assertIn("吊销", resp.text)
         self._assert_no_raw_sensitive(resp.text, msg="吊销后兑换错误页")
+        resp = client.request("GET", read_path)
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn("GRANT_INVALID", resp.text)
+        self._assert_no_raw_sensitive(resp.text, msg="吊销后阅读错误页")
+        resp = client.request("GET", f"/portal/download/{grant_id}")
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self._assert_no_raw_sensitive(resp.text, msg="吊销后下载错误页")
 
         # 13) 机主吊销远程 Token 后，访客刷新 /portal 自动失效并清除 Cookie
         tokens = self.auth.list_tokens(
@@ -981,15 +1021,15 @@ class PortalGatewayTestCase(unittest.TestCase):
         self.assertIn("Max-Age=0", cleared)
         self.assertNotIn("clearlink_portal_token", client.jar)
 
-        # 无有效会话访问受限页面 -> 303 回 /portal
+        # 无有效会话访问受限页面 -> 303 回登录页并带会话过期提示
         resp = client.request(
             "GET", "/portal/resource?id=green-team-handbook"
         )
         self.assertEqual(resp.status, 303)
-        self.assertEqual(resp.headers.get("location"), "/portal")
+        self.assertEqual(resp.headers.get("location"), "/portal?notice=session_expired")
         resp = client.request("GET", "/portal/requests")
         self.assertEqual(resp.status, 303)
-        self.assertEqual(resp.headers.get("location"), "/portal")
+        self.assertEqual(resp.headers.get("location"), "/portal?notice=session_expired")
 
         # 审计链有效且不包含明文配对码/Token/claim_secret
         chain = self.store.verify_audit_chain()
@@ -1378,6 +1418,959 @@ class PortalGatewayTestCase(unittest.TestCase):
         actions = {row["action"] for row in self.store.list_audit(limit=1000)}
         self.assertIn("join_request_created", actions)
         self.assertIn("pairing_invite_claimed", actions)
+
+
+    # ------------------------------------------------------------ T5-3 新增回归用例
+
+    def _login_via_invite(
+        self,
+        client: _HttpClient,
+        user_id: str,
+        *,
+        display_name: str = "",
+        clearance: str = "AMBER",
+    ) -> None:
+        invite = self.auth.create_invite(
+            "alice",
+            user_id,
+            display_name=display_name or user_id,
+            role="member",
+            org="remote-lab",
+            clearance=clearance,
+            public_url=self.base_url,
+        )
+        self._bootstrap_csrf(client)
+        resp = self._post_form(
+            client,
+            "/portal/claim",
+            {"code": invite["code"], "label": "测试浏览器"},
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertTrue(client.jar.get("clearlink_portal_token", "").startswith("cltok_"))
+
+    def test_invite_prefill_xss_and_session_expired_notice(self) -> None:
+        # GET /portal?invite=... 自动安全预填，不自动消费配对码
+        client = self._new_client()
+        invite = self.auth.create_invite(
+            "alice",
+            "remote-prefill",
+            display_name="Prefill",
+            public_url=self.base_url,
+        )
+        resp = client.request(
+            "GET", "/portal?invite=" + urllib.parse.quote(invite["code"])
+        )
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn(f'value="{html.escape(invite["code"], quote=True)}"', resp.text)
+        self.assertNotIn("clearlink_portal_token", client.jar)
+        # 只是预填，服务端配对码仍有效可正常兑换
+        csrf = client.jar.get("clearlink_portal_csrf", "")
+        resp = self._post_form(
+            client, "/portal/claim", {"code": invite["code"], "label": "手机"}
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(resp.headers.get("location"), "/portal")
+
+        # 恶意 invite 参数必须转义，不产生未转义脚本
+        evil = '"> <script>alert("invite")</script> & clpair_x'
+        client2 = self._new_client()
+        resp = client2.request("GET", "/portal?invite=" + urllib.parse.quote(evil))
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertNotIn('<script>alert("invite")</script>', resp.text)
+        self.assertIn("&lt;script&gt;alert(&quot;invite&quot;)&lt;/script&gt;", resp.text)
+
+        # 会话过期：POST 受限接口跳 /portal?notice=session_expired
+        fresh = self._new_client()
+        self._bootstrap_csrf(fresh)
+        resp = self._post_form(
+            fresh,
+            "/portal/request-access",
+            {
+                "resource_id": "amber-q3-budget",
+                "purpose": "无会话提交应跳登录页",
+            },
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(resp.headers.get("location"), "/portal?notice=session_expired")
+        resp = fresh.request("GET", "/portal?notice=session_expired")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn("banner-warn", resp.text)
+        self.assertIn(
+            "登录会话已过期或已退出，请重新通过配对码或敲门加入", resp.text
+        )
+
+    def test_knock_failure_and_request_access_validation_preserve_inputs(self) -> None:
+        # 1) 敲门校验失败：保留称呼/账号/团队/用途（含 XSS 转义）
+        client = self._new_client()
+        self._bootstrap_csrf(client)
+        resp = self._post_form(
+            client,
+            "/portal/knock",
+            {
+                "requester_name": '访客甲 <script>alert("k")</script>',
+                "requested_user_id": "remote-keep",
+                "org": "海洋学院 & 实验室",
+                "purpose": "短",  # 少于 3 字符触发 ValidationError
+            },
+        )
+        self.assertEqual(resp.status, 400, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertNotIn('<script>alert("k")</script>', resp.text)
+        self.assertIn("&lt;script&gt;alert(&quot;k&quot;)&lt;/script&gt;", resp.text)
+        self.assertIn('value="remote-keep"', resp.text)
+        self.assertIn('value="海洋学院 &amp; 实验室"', resp.text)
+        self.assertIn(">短</textarea>", resp.text)
+
+        # 配对码失败保留设备名称（不回显无效配对码本身）
+        resp = self._post_form(
+            client,
+            "/portal/claim",
+            {"code": "clpair_invalid_marker_xyz", "label": "我的手机 Chrome"},
+        )
+        self.assertEqual(resp.status, 401, msg=resp.text[:500])
+        self.assertIn('value="我的手机 Chrome"', resp.text)
+        self.assertNotIn("clpair_invalid_marker_xyz", resp.text)
+
+        # 2) 已登录访客提交批量申请校验失败：保留 purpose/question/勾选 resource_ids
+        visitor = self._new_client()
+        self._login_via_invite(visitor, "remote-keep-form", display_name="保留表单访客")
+        resp = self._post_form(
+            visitor,
+            "/portal/request-access",
+            {
+                "resource_id": ["amber-q3-budget", "no-such-resource-id"],
+                "purpose": '保留用途 <b>&"',
+                "question": "保留的具体问题 <script>alert('q')</script>",
+            },
+        )
+        self.assertGreaterEqual(resp.status, 400, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn("保留用途 &lt;b&gt;&amp;&quot;", resp.text)
+        self.assertIn(
+            "保留的具体问题 &lt;script&gt;alert(&#x27;q&#x27;)&lt;/script&gt;",
+            resp.text,
+        )
+        self.assertNotIn("<script>alert('q')</script>", resp.text)
+        self.assertIn(
+            'name="resource_id" value="amber-q3-budget" checked', resp.text
+        )
+
+        # 缺少用途时同样保留问题与已勾选资料
+        resp = self._post_form(
+            visitor,
+            "/portal/request-access",
+            {
+                "resource_id": ["amber-q3-budget"],
+                "purpose": "",
+                "question": "空用途也要保留问题",
+            },
+        )
+        self.assertEqual(resp.status, 400, msg=resp.text[:500])
+        self.assertIn("空用途也要保留问题", resp.text)
+        self.assertIn(
+            'name="resource_id" value="amber-q3-budget" checked', resp.text
+        )
+
+    def test_multi_knock_records_switch_backward_compat_and_cancel(self) -> None:
+        import base64 as _b64
+        import json as _json
+
+        def _knock_ids(jar_value: str) -> List[str]:
+            if not jar_value:
+                return []
+            padded = jar_value + "=" * (-len(jar_value) % 4)
+            parsed = _json.loads(_b64.urlsafe_b64decode(padded.encode("ascii")))
+            return [str(pair[0]) for pair in parsed]
+
+        client = self._new_client()
+        self._bootstrap_csrf(client)
+        resp = self._post_form(
+            client,
+            "/portal/knock",
+            {
+                "requester_name": "访客甲",
+                "requested_user_id": "remote-knock-a",
+                "org": "甲团队",
+                "purpose": "第一条敲门：联合研究赤潮",
+            },
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        join_a = client.jar.get("clearlink_knock_id", "")
+        self.assertTrue(join_a.startswith("join_"))
+        self.assertIn("clearlink_knocks", client.jar)
+        # 新 Cookie 保持安全属性与长度上限
+        cookie_header = self._cookie_header(resp, "clearlink_knocks")
+        self.assertIsNotNone(cookie_header)
+        assert cookie_header is not None
+        self.assertIn("HttpOnly", cookie_header)
+        self.assertIn("SameSite=Strict", cookie_header)
+        self.assertIn("Path=/portal", cookie_header)
+        self.assertLessEqual(len(client.jar["clearlink_knocks"]), 1800)
+
+        # 第二次敲门不丢第一条记录
+        resp = self._post_form(
+            client,
+            "/portal/knock",
+            {
+                "requester_name": "访客乙",
+                "requested_user_id": "remote-knock-b",
+                "org": "乙团队",
+                "purpose": "第二条敲门：复核潮汐数据",
+            },
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        join_b = client.jar.get("clearlink_knock_id", "")
+        self.assertTrue(join_b.startswith("join_"))
+        self.assertNotEqual(join_a, join_b)
+
+        # 状态页展示两条历史记录与称呼/用途摘要，并可切换查看
+        resp = client.request("GET", "/portal/knock-status")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn("访客甲", resp.text)
+        self.assertIn("访客乙", resp.text)
+        self.assertIn(join_a, resp.text)
+        self.assertIn(join_b, resp.text)
+        self.assertIn("/portal/knock-status?request_id=" + join_a, resp.text)
+        self.assertIn("/portal/knock-status?request_id=" + join_b, resp.text)
+        self.assertIn("第一条敲门", resp.text)
+        self.assertIn("第二条敲门", resp.text)
+        self.assertIn("我的敲门申请记录", resp.text)
+
+        resp = client.request(
+            "GET", "/portal/knock-status?request_id=" + urllib.parse.quote(join_a)
+        )
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self.assertIn("第一条敲门：联合研究赤潮", resp.text)
+        self.assertIn('<li class="current">', resp.text)
+
+        # 旧版单值 Cookie 向后兼容（仅设置旧 id/secret 两个 Cookie）
+        legacy_created = self.auth.create_join_request(
+            "旧版访客", "旧版单值 Cookie 兼容验证", requested_user_id="remote-legacy"
+        )
+        legacy = self._new_client()
+        legacy.jar["clearlink_knock_id"] = legacy_created["request_id"]
+        legacy.jar["clearlink_knock_secret"] = legacy_created["claim_secret"]
+        resp = legacy.request("GET", "/portal/knock-status")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self.assertIn("旧版访客", resp.text)
+        self.assertIn("旧版单值 Cookie 兼容验证", resp.text)
+
+        # 取消敲门缺少 CSRF -> 403，记录不被清除
+        resp = client.request(
+            "POST",
+            "/portal/knock-cancel",
+            form=[("request_id", join_a)],
+        )
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self.assertIn(join_a, _knock_ids(client.jar.get("clearlink_knocks", "")))
+
+        # 取消第一条：本地记录清除并给出确认提示，第二条仍保留
+        resp = self._post_form(
+            client, "/portal/knock-cancel", {"request_id": join_a}
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertIn("cancelled", resp.headers.get("location", ""))
+        ids_after_cancel_a = _knock_ids(client.jar.get("clearlink_knocks", ""))
+        self.assertNotIn(join_a, ids_after_cancel_a)
+        self.assertIn(join_b, ids_after_cancel_a)
+        resp = client.request("GET", resp.headers.get("location") or "/portal")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self.assertIn("已放弃当前等待，可重新提交", resp.text)
+        self.assertNotIn(join_a, resp.text)
+        self.assertIn(join_b, resp.text)
+
+        # 取消最后一条：回到登录页并展示确认提示，全部敲门 Cookie 清除
+        resp = self._post_form(
+            client, "/portal/knock-cancel", {"request_id": join_b}
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(resp.headers.get("location"), "/portal?msg=knock_cancelled")
+        for name in (
+            "clearlink_knocks",
+            "clearlink_knock_id",
+            "clearlink_knock_secret",
+        ):
+            self.assertNotIn(name, client.jar)
+        resp = client.request("GET", "/portal?msg=knock_cancelled")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self.assertIn("已放弃当前等待，可重新提交", resp.text)
+
+    def test_workspace_zone_split_search_highlight_and_requests_refresh(self) -> None:
+        # 机主开启红色区人工审批模式，红色资源进入门户目录
+        alice_service = ClearLinkService(self.store, "alice", clock=self.clock)
+        alice_service.set_access_policy(red_mode="manual")
+
+        visitor = self._new_client()
+        self._login_via_invite(
+            visitor, "remote-ux", display_name="体验访客", clearance="RED"
+        )
+        resp = visitor.request("GET", "/portal")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        page = resp.text
+        # 黄色区与红色人工审批区分开展示
+        self.assertIn("黄色区 · 需机主审批", page)
+        self.assertIn("红色区 · 机主人工审批", page)
+        self.assertIn("黄色区 AMBER", page)
+        self.assertIn("红色区 RED", page)
+        self.assertIn("2026 Q3 项目预算草案（内部）", page)
+        self.assertIn("并购意向书（绝密）", page)
+        # 顶部锚点链接直达 batch-box
+        self.assertIn('href="#batch-box"', page)
+        self.assertIn('id="batch-box"', page)
+        # 卡片阅读流：Wiki 摘要与允许用途位于复选框之前
+        card_start = page.index('data-resource-id="amber-q3-budget"')
+        card_end = page.index("</article>", card_start)
+        card_html = page[card_start:card_end]
+        self.assertLess(card_html.index("Wiki 摘要"), card_html.index('name="resource_id"'))
+        self.assertNotIn("allowed_purposes", page)
+        self.assertNotIn("requester_name", page)
+
+        # 搜索关键词安全高亮 + 共匹配 N 项
+        resp = visitor.request(
+            "GET", "/portal?q=" + urllib.parse.quote("秋季招聘")
+        )
+        self.assertEqual(resp.status, 200)
+        self._assert_html_security_headers(resp)
+        self.assertIn("<mark>秋季招聘</mark>", resp.text)
+        self.assertIn("共匹配", resp.text)
+        self.assertIn("2026 ", resp.text)
+        self.assertIn("计划（内部）", resp.text)
+        self.assertNotIn("团队协作手册（公开版）", resp.text)
+
+        # 搜索词中的 XSS 必须转义
+        evil_query = "<script>alert('search')</script>"
+        resp = visitor.request(
+            "GET", "/portal?q=" + urllib.parse.quote(evil_query)
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertNotIn(evil_query, resp.text)
+        self.assertIn("&lt;script&gt;alert(&#x27;search&#x27;)&lt;/script&gt;", resp.text)
+
+        # /portal/requests 无待审批时不自动刷新
+        resp = visitor.request("GET", "/portal/requests")
+        self.assertEqual(resp.status, 200)
+        self.assertNotIn('http-equiv="refresh" content="15"', resp.text)
+
+        # 提交一条待审批申请后：15 秒自动刷新 + 中文友好标签
+        resp = self._post_form(
+            visitor,
+            "/portal/request-access",
+            {
+                "resource_id": ["amber-q3-budget"],
+                "purpose": "验证待审批自动刷新",
+                "question": "状态何时更新？",
+            },
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        resp = visitor.request("GET", "/portal/requests")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn('<meta http-equiv="refresh" content="15">', resp.text)
+        self.assertIn("待审批", resp.text)
+        self.assertIn("申请用途", resp.text)
+        self.assertIn("具体问题", resp.text)
+        for leaked in ("allowed_purposes", "requester_name", "用途 purpose", "问题 question"):
+            self.assertNotIn(leaked, resp.text)
+
+    def test_read_page_prg_markdown_safety_download_auth_and_headers(self) -> None:
+        # 1) 创建访客并取得 amber 资源授权
+        owner = self._new_client()
+        self._login_via_invite(owner, "remote-reader", display_name="阅读访客")
+        resp = self._post_form(
+            owner,
+            "/portal/request-access",
+            {
+                "resource_id": ["amber-q3-budget"],
+                "purpose": "验证 PRG 阅读与下载",
+            },
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        pending = self.store.list_requests(
+            requester_id="remote-reader", status="PENDING"
+        )
+        self.assertEqual(len(pending), 1)
+        request_id = pending[0]["id"]
+        alice_service = ClearLinkService(self.store, "alice", clock=self.clock)
+        approvals = alice_service.list_approvals("PENDING")
+        detail = next(
+            row for row in approvals["requests"] if row["request_id"] == request_id
+        )
+        item_id = detail["items"][0]["item_id"]
+        decided = alice_service.decide_batch(
+            request_id,
+            [
+                {
+                    "item_id": item_id,
+                    "decision": "approve",
+                    "approved_mode": "original",
+                }
+            ],
+        )
+        grant_id = list(decided["grants"])[0]["grant_id"]
+
+        # POST redeem -> 303 PRG；GET read -> 200；GET download -> 附件
+        resp = self._post_form(owner, "/portal/redeem", {"grant_id": grant_id})
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(resp.headers.get("location"), f"/portal/read/{grant_id}")
+        resp = owner.request("GET", f"/portal/read/{grant_id}")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn("2026 Q3 项目预算草案（内部）", resp.text)
+        self.assertIn("下载文件", resp.text)
+        self.assertIn(f"/portal/download/{grant_id}", resp.text)
+        self.assertIn("剩余", resp.text)
+        self.assertIn("原文", resp.text)
+        download = owner.request("GET", f"/portal/download/{grant_id}")
+        self.assertEqual(download.status, 200, msg=download.text[:500])
+        self.assertIn("attachment", download.headers.get("content-disposition", ""))
+        self.assertEqual(
+            download.headers.get("content-type"), "text/plain; charset=utf-8"
+        )
+        self.assertEqual(download.headers.get("x-content-type-options"), "nosniff")
+        self.assertIn("8.5 折", download.text)
+
+        # 非授权用户（已登录他人）-> 403
+        other = self._new_client()
+        self._login_via_invite(other, "remote-other", display_name="其他访客")
+        resp = other.request("GET", f"/portal/read/{grant_id}")
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertNotIn("8.5 折", resp.text)
+        resp = other.request("GET", f"/portal/download/{grant_id}")
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self.assertNotIn("8.5 折", resp.text)
+
+        # 未登录用户 -> 303 回登录页提示会话过期
+        anonymous = self._new_client()
+        resp = anonymous.request("GET", f"/portal/download/{grant_id}")
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(resp.headers.get("location"), "/portal?notice=session_expired")
+
+        # 2) Markdown 纯服务端安全渲染与 raw/pretty 切换
+        danger = (
+            "# 标题 <script>alert(1)</script>\n\n"
+            "**加粗** 与 `code` 以及 *斜体*\n\n"
+            "- 项一\n- 项二\n\n"
+            "> 引用<img src=x onerror=alert(1)>\n"
+        )
+        rendered = portal.render_markdown_safe(danger)
+        self.assertNotIn("<script>alert(1)</script>", rendered)
+        self.assertNotIn("<img src=x", rendered)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
+        self.assertIn("<h1>", rendered)
+        self.assertIn("<strong>", rendered)
+        self.assertIn("<code>", rendered)
+        self.assertIn("<li>", rendered)
+        self.assertIn("<blockquote>", rendered)
+
+        markdown_data = {
+            "resource_id": "md-demo",
+            "title": "说明文档 <b>草稿</b>",
+            "zone": "AMBER",
+            "mode": "original",
+            "mode_label": "原文",
+            "media_type": "text/markdown",
+            "grant_id": "grt_md_demo",
+            "expires_at": "2027-01-01T00:00:00Z",
+            "content": "# 说明\n\n<script>alert('md')</script>\n",
+        }
+        pretty_html = portal.render_portal_reading(
+            user={"id": "remote-reader", "display_name": "阅读访客"},
+            resource_data=markdown_data,
+            csrf_token="csrf-read",
+            grant_id="grt_md_demo",
+            view="pretty",
+            remaining_text="剩余 6 天",
+        )
+        self.assertIn("<h1>说明</h1>", pretty_html)
+        self.assertNotIn("<script>alert('md')</script>", pretty_html)
+        self.assertIn("&lt;script&gt;alert(&#x27;md&#x27;)&lt;/script&gt;", pretty_html)
+        self.assertIn("下载文件", pretty_html)
+        self.assertIn("/portal/download/grt_md_demo", pretty_html)
+        self.assertIn("剩余 6 天", pretty_html)
+        self.assertIn("?view=raw", pretty_html)
+        self.assertIn("?view=pretty", pretty_html)
+        self.assertNotIn("<script", pretty_html.lower())
+        raw_html = portal.render_portal_reading(
+            user={"id": "remote-reader", "display_name": "阅读访客"},
+            resource_data=markdown_data,
+            csrf_token="csrf-read",
+            grant_id="grt_md_demo",
+            view="raw",
+        )
+        self.assertIn("<pre", raw_html)
+        self.assertIn("&lt;script&gt;", raw_html)
+        self.assertNotIn("<h1>说明</h1>", raw_html)
+        # 纯文本始终使用等宽 pre
+        plain_html = portal.render_portal_reading(
+            user={"id": "remote-reader"},
+            resource_data={
+                "resource_id": "plain-demo",
+                "title": "纯文本",
+                "media_type": "text/plain",
+                "grant_id": "grt_plain",
+                "content": "# 不是标题 <script>x</script>",
+            },
+            csrf_token="csrf-read",
+            view="pretty",
+        )
+        self.assertIn("<pre", plain_html)
+        self.assertNotIn("<h1>", plain_html)
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", plain_html)
+
+        # 3) 下载文件名严格净化，防响应头注入与路径穿越
+        from clearlink.gateway import _download_content_disposition
+
+        disposition = _download_content_disposition(
+            '报告\r\nX-Injected: 1/../../etc/passwd"evil".md',
+            "res_1",
+            "grt_1",
+        )
+        self.assertIn("attachment;", disposition)
+        self.assertNotIn("\r", disposition)
+        self.assertNotIn("\n", disposition)
+        self.assertNotIn("/", disposition)
+        self.assertNotIn("\\", disposition)
+        self.assertNotIn('""', disposition)
+        self.assertIn("filename=", disposition)
+
+
+    def test_redeem_prg_readonly_and_revoke_between_post_and_get(self) -> None:
+        """POST redeem 只预检不消费；POST 与 GET 之间吊销授权，GET 立即拒绝。"""
+        owner = self._new_client()
+        self._login_via_invite(owner, "remote-race", display_name="吊销窗口访客")
+        alice_service = ClearLinkService(self.store, "alice", clock=self.clock)
+
+        def _submit_and_approve(purpose: str, *, one_time: bool = False) -> str:
+            resp = self._post_form(
+                owner,
+                "/portal/request-access",
+                {
+                    "resource_id": ["amber-q3-budget"],
+                    "purpose": purpose,
+                },
+            )
+            self.assertEqual(resp.status, 303, msg=resp.text[:500])
+            pending = self.store.list_requests(
+                requester_id="remote-race", status="PENDING"
+            )
+            self.assertEqual(len(pending), 1)
+            request_id = pending[0]["id"]
+            approvals = alice_service.list_approvals("PENDING")
+            detail = next(
+                row
+                for row in approvals["requests"]
+                if row["request_id"] == request_id
+            )
+            decision = {
+                "item_id": detail["items"][0]["item_id"],
+                "decision": "approve",
+                "approved_mode": "original",
+            }
+            if one_time:
+                decision["one_time"] = True
+            decided = alice_service.decide_batch(request_id, [decision])
+            return list(decided["grants"])[0]["grant_id"]
+
+        # 1) 吊销窗口：POST redeem 返回 303 后、GET 前机主立即吊销
+        grant_id = _submit_and_approve("验证 PRG 吊销即时生效")
+        resp = self._post_form(owner, "/portal/redeem", {"grant_id": grant_id})
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(resp.headers.get("location"), f"/portal/read/{grant_id}")
+        # POST 阶段不提前消耗次数
+        stored = self.store.get_grant(grant_id)
+        self.assertEqual(stored["status"], "ACTIVE")
+        self.assertEqual(int(stored["redeem_count"] or 0), 0)
+        self.assertEqual(int(stored["uses_left"]), -1)
+
+        alice_service.revoke_grant(grant_id, reason="POST 与 GET 之间立即吊销")
+        resp = owner.request("GET", f"/portal/read/{grant_id}")
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn("GRANT_INVALID", resp.text)
+        self.assertIn("吊销", resp.text)
+        self.assertNotIn("8.5 折", resp.text)
+        self.assertNotIn("zhangwei@example.com", resp.text)
+        resp = owner.request("GET", f"/portal/download/{grant_id}")
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self.assertNotIn("8.5 折", resp.text)
+        self.assertNotIn("zhangwei@example.com", resp.text)
+
+        # 2) 单次授权 one_time=True：POST 不消费，首次 GET read 恰好消费 1 次，刷新即拒绝
+        one_time_grant = _submit_and_approve("验证单次授权 PRG 只消费一次", one_time=True)
+        before = self.store.get_grant(one_time_grant)
+        self.assertEqual(before["status"], "ACTIVE")
+        self.assertEqual(int(before["uses_left"]), 1)
+        self.assertEqual(int(before["redeem_count"] or 0), 0)
+
+        resp = self._post_form(owner, "/portal/redeem", {"grant_id": one_time_grant})
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        after_post = self.store.get_grant(one_time_grant)
+        self.assertEqual(after_post["status"], "ACTIVE")
+        self.assertEqual(int(after_post["uses_left"]), 1)
+        self.assertEqual(int(after_post["redeem_count"] or 0), 0)
+
+        resp = owner.request("GET", f"/portal/read/{one_time_grant}")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self.assertIn("8.5 折", resp.text)
+        after_read = self.store.get_grant(one_time_grant)
+        self.assertEqual(after_read["status"], "USED")
+        self.assertEqual(int(after_read["uses_left"]), 0)
+        self.assertEqual(int(after_read["redeem_count"] or 0), 1)
+
+        # 第二次读取/下载均因单次授权已用完而拒绝且不泄漏原文
+        resp = owner.request("GET", f"/portal/read/{one_time_grant}")
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self.assertIn("GRANT_INVALID", resp.text)
+        self.assertNotIn("8.5 折", resp.text)
+        resp = owner.request("GET", f"/portal/download/{one_time_grant}")
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self.assertNotIn("8.5 折", resp.text)
+
+    def _approve_single_original_grant(self, user_id: str, purpose: str) -> str:
+        alice_service = ClearLinkService(self.store, "alice", clock=self.clock)
+        pending = self.store.list_requests(requester_id=user_id, status="PENDING")
+        self.assertEqual(len(pending), 1)
+        request_id = pending[0]["id"]
+        approvals = alice_service.list_approvals("PENDING")
+        detail = next(
+            row for row in approvals["requests"] if row["request_id"] == request_id
+        )
+        decided = alice_service.decide_batch(
+            request_id,
+            [
+                {
+                    "item_id": detail["items"][0]["item_id"],
+                    "decision": "approve",
+                    "approved_mode": "original",
+                }
+            ],
+        )
+        return list(decided["grants"])[0]["grant_id"]
+
+    def test_cloudflare_email_off_wraps_read_and_green_content(self) -> None:
+        # 绿区直读页面同样包裹 email_off
+        visitor = self._new_client()
+        self._login_via_invite(visitor, "remote-email-green", display_name="绿区访客")
+        resp = visitor.request("GET", "/portal/resource?id=green-team-handbook")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        start = resp.text.index("<!--email_off-->")
+        end = resp.text.index("<!--/email_off-->")
+        content_pos = resp.text.index("所有跨 Agent 协作都先建立任务契约")
+        self.assertLess(start, content_pos)
+        self.assertLess(content_pos, end)
+
+        # 授权读取页面：正文与邮箱原文位于 email_off 注释之间
+        resp = self._post_form(
+            visitor,
+            "/portal/request-access",
+            {"resource_id": ["amber-q3-budget"], "purpose": "验证 email_off 包裹"},
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        grant_id = self._approve_single_original_grant(
+            "remote-email-green", "验证 email_off 包裹"
+        )
+        resp = visitor.request("GET", f"/portal/read/{grant_id}")
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        start = resp.text.index("<!--email_off-->")
+        end = resp.text.index("<!--/email_off-->")
+        for marker in ("zhangwei@example.com", "服务器采购 12 万元"):
+            position = resp.text.index(marker)
+            self.assertLess(start, position)
+            self.assertLess(position, end)
+
+    def test_portal_token_login_validation_success_revoke_and_rate_limit(self) -> None:
+        # 准备一个有效访问令牌
+        invite = self.auth.create_invite(
+            "alice",
+            "remote-token-login",
+            display_name="令牌登录访客",
+            public_url=self.base_url,
+        )
+        claimed = self.auth.claim_invite(invite["code"], label="令牌登录测试")
+        token = claimed["token"]
+
+        client = self._new_client()
+        login_page, csrf = self._bootstrap_csrf(client)
+        self.assertIn('action="/portal/login"', login_page.text)
+        self.assertIn("已有访问令牌（Token）直接登录", login_page.text)
+        self.assertIn('type="password"', login_page.text)
+        self.assertIn('name="token"', login_page.text)
+
+        # 缺 CSRF -> 403
+        resp = self._post_form(
+            client,
+            "/portal/login",
+            {"token": token},
+            include_csrf=False,
+        )
+        self.assertEqual(resp.status, 403, msg=resp.text[:500])
+        self.assertNotIn("clearlink_portal_token", client.jar)
+
+        # 错误令牌：200 友好错误、不回填明文、no-store、不种会话 Cookie
+        wrong_token = "cltok_wrong_login_marker_123456"
+        resp = self._post_form(client, "/portal/login", {"token": wrong_token})
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn("banner-error", resp.text)
+        self.assertNotIn(wrong_token, resp.text)
+        self.assertEqual(resp.headers.get("cache-control"), "no-store")
+        self.assertNotIn("clearlink_portal_token", client.jar)
+
+        # 空令牌 -> 400 且不回显
+        resp = self._post_form(client, "/portal/login", {"token": ""})
+        self.assertEqual(resp.status, 400, msg=resp.text[:500])
+        self.assertNotIn("clearlink_portal_token", client.jar)
+
+        # 有效令牌 + 可信反代 HTTPS：303 /portal，Cookie 带 Secure/HttpOnly/SameSite=Strict
+        proxy_headers = {"X-Forwarded-Proto": "https"}
+        resp = self._post_form(
+            client,
+            "/portal/login",
+            {"token": token},
+            headers=proxy_headers,
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(resp.headers.get("location"), "/portal")
+        token_cookie = self._cookie_header(resp, "clearlink_portal_token")
+        self.assertIsNotNone(token_cookie)
+        assert token_cookie is not None
+        self.assertIn("HttpOnly", token_cookie)
+        self.assertIn("SameSite=Strict", token_cookie)
+        self.assertIn("Path=/portal", token_cookie)
+        self.assertIn("Secure", token_cookie)
+        self.assertNotIn(token, resp.text)
+        resp = client.request("GET", "/portal", headers=proxy_headers)
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self._assert_html_security_headers(resp)
+        self.assertIn("资源目录与协作申请", resp.text)
+        self.assertIn("@remote-token-login", resp.text)
+
+        # 已吊销令牌登录被拒（200 错误、不发 Cookie）
+        revoked = self.auth.revoke_token("alice", claimed["token_id"], reason="测试吊销")
+        self.assertEqual(revoked["status"], "REVOKED")
+        revoked_client = self._new_client()
+        self._bootstrap_csrf(revoked_client)
+        resp = self._post_form(
+            revoked_client, "/portal/login", {"token": token}
+        )
+        self.assertEqual(resp.status, 200, msg=resp.text[:500])
+        self.assertIn("banner-error", resp.text)
+        self.assertNotIn(token, resp.text)
+        self.assertNotIn("clearlink_portal_token", revoked_client.jar)
+
+        # 高频错误登录触发 429 限流（独立 auth_failure_limiter）
+        limited_client, _limited_port = self._start_extra_server(
+            pair_rate_limit=0, auth_failure_limit=2
+        )
+        self._bootstrap_csrf(limited_client)
+        statuses = []
+        for _ in range(3):
+            resp = self._post_form(
+                limited_client,
+                "/portal/login",
+                {"token": "cltok_rate_limit_wrong_token"},
+            )
+            statuses.append(resp.status)
+        self.assertEqual(statuses, [200, 200, 429])
+        self.assertIn("RATE_LIMITED", resp.text)
+        self.assertNotIn("clearlink_portal_token", limited_client.jar)
+
+        # H1 回归：触发 429 后，紧接着提交真实有效 Token 也必须直接 429，
+        # 绝不调用 authenticate_token / 下发会话 Cookie（防止限速后猜测 oracle）
+        valid_invite = self.auth.create_invite(
+            "alice",
+            "remote-rate-limited-valid",
+            display_name="限流后有效令牌访客",
+            public_url=self.base_url,
+        )
+        valid_token = self.auth.claim_invite(
+            valid_invite["code"], label="限流后有效令牌"
+        )["token"]
+        from unittest import mock as _mock
+        from clearlink.remote_auth import RemoteAuthStore as _RemoteAuthStore
+
+        with _mock.patch.object(
+            _RemoteAuthStore,
+            "authenticate_token",
+            side_effect=AssertionError("超限后不应调用 authenticate_token"),
+        ) as auth_mock:
+            resp = self._post_form(
+                limited_client,
+                "/portal/login",
+                {"token": valid_token},
+            )
+        self.assertEqual(resp.status, 429, msg=resp.text[:500])
+        self.assertEqual(resp.headers.get("cache-control"), "no-store")
+        self.assertIn("RATE_LIMITED", resp.text)
+        self.assertNotIn("clearlink_portal_token", limited_client.jar)
+        self.assertIsNone(self._cookie_header(resp, "clearlink_portal_token"))
+        self.assertNotIn(valid_token, resp.text)
+        self.assertFalse(auth_mock.called)
+
+    def test_pair_cancel_and_portal_knock_cancel_update_server_state(self) -> None:
+        from clearlink.errors import InvalidStateError
+
+        # 1) JSON /pair/cancel：错误凭证拒绝且保持 PENDING
+        api_client = self._new_client()
+        resp = api_client.request(
+            "POST",
+            "/pair/request",
+            json_body={
+                "requester_name": "取消测试访客",
+                "purpose": "验证服务端真取消",
+                "requested_user_id": "remote-cancel-api",
+            },
+        )
+        self.assertEqual(resp.status, 200, msg=resp.text)
+        created = resp.json()
+        request_id = created["request_id"]
+        claim_secret = created["claim_secret"]
+        wrong_secret = "clsec_wrong_cancel_secret_123"
+
+        resp = api_client.request(
+            "POST",
+            "/pair/cancel",
+            json_body={"request_id": request_id, "claim_secret": wrong_secret},
+        )
+        self.assertEqual(resp.status, 401, msg=resp.text)
+        self.assertEqual(resp.json()["error"]["code"], "UNAUTHENTICATED")
+        self.assertNotIn(wrong_secret, resp.text)
+        self.assertNotIn(claim_secret, resp.text)
+        self.assertEqual(
+            self.auth.get_join_request(request_id)["status"], "PENDING"
+        )
+        self.assertEqual(
+            [r["request_id"] for r in self.auth.list_join_requests(status="PENDING")],
+            [request_id],
+        )
+
+        resp = api_client.request(
+            "POST",
+            "/pair/cancel",
+            json_body={"request_id": request_id, "claim_secret": claim_secret},
+        )
+        self.assertEqual(resp.status, 200, msg=resp.text)
+        cancelled = resp.json()
+        self.assertEqual(cancelled["status"], "CANCELLED")
+        self.assertEqual(cancelled["decision_note"], "cancelled_by_requester")
+        self.assertNotIn(claim_secret, resp.text)
+        self.assertEqual(
+            self.auth.list_join_requests(status="PENDING"), []
+        )
+        self.assertEqual(
+            [r["request_id"] for r in self.auth.list_join_requests(status="CANCELLED")],
+            [request_id],
+        )
+        with self.assertRaises(InvalidStateError):
+            self.auth.decide_join_request("alice", request_id, "approve")
+        checked = self.auth.check_and_claim_join_request(
+            request_id, claim_secret, claim=True
+        )
+        self.assertEqual(checked["status"], "CANCELLED")
+        self.assertNotIn("token", checked)
+        # 幂等再次取消
+        again = self.auth.cancel_join_request(request_id, claim_secret)
+        self.assertEqual(again["status"], "CANCELLED")
+        self.assertTrue(again.get("already_cancelled"))
+        audit_blob = json.dumps(
+            self.store.list_audit(limit=1000), ensure_ascii=False
+        )
+        self.assertIn("join_request_cancelled", audit_blob)
+        self.assertNotIn(claim_secret, audit_blob)
+
+        # 2) /portal/knock-cancel：服务端 PENDING -> CANCELLED，机主列表不再见孤儿
+        client = self._new_client()
+        self._bootstrap_csrf(client)
+        resp = self._post_form(
+            client,
+            "/portal/knock",
+            {
+                "requester_name": "门户取消失败访客",
+                "requested_user_id": "remote-knock-cancel",
+                "purpose": "门户取消应真撤销服务端 PENDING",
+            },
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        portal_join_id = client.jar.get("clearlink_knock_id", "")
+        portal_secret = client.jar.get("clearlink_knock_secret", "")
+        self.assertTrue(portal_join_id.startswith("join_"))
+        self.assertEqual(
+            self.auth.get_join_request(portal_join_id)["status"], "PENDING"
+        )
+        self.assertIn(
+            portal_join_id,
+            [r["request_id"] for r in self.auth.list_join_requests(status="PENDING")],
+        )
+        resp = self._post_form(
+            client, "/portal/knock-cancel", {"request_id": portal_join_id}
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(
+            self.auth.get_join_request(portal_join_id)["status"], "CANCELLED"
+        )
+        self.assertEqual(self.auth.list_join_requests(status="PENDING"), [])
+        with self.assertRaises(InvalidStateError):
+            self.auth.decide_join_request("alice", portal_join_id, "approve")
+        cancelled_view = self.auth.check_and_claim_join_request(
+            portal_join_id, portal_secret, claim=True
+        )
+        self.assertEqual(cancelled_view["status"], "CANCELLED")
+        self.assertNotIn("token", cancelled_view)
+        self.assertNotIn("clearlink_knocks", client.jar)
+
+        # 3) 已批准/已失效记录取消时优雅降级继续清理 Cookie，不 500
+        client2 = self._new_client()
+        self._bootstrap_csrf(client2)
+        resp = self._post_form(
+            client2,
+            "/portal/knock",
+            {
+                "requester_name": "已批准后取消",
+                "requested_user_id": "remote-knock-approved",
+                "purpose": "服务端已批准时取消应优雅降级",
+            },
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        approved_id = client2.jar.get("clearlink_knock_id", "")
+        self.auth.decide_join_request("alice", approved_id, "approve")
+        resp = self._post_form(
+            client2, "/portal/knock-cancel", {"request_id": approved_id}
+        )
+        self.assertEqual(resp.status, 303, msg=resp.text[:500])
+        self.assertEqual(
+            self.auth.get_join_request(approved_id)["status"], "APPROVED"
+        )
+        self.assertEqual(resp.headers.get("location"), "/portal?msg=knock_cancelled")
+
+    def test_download_ascii_fallback_for_chinese_titles(self) -> None:
+        from clearlink.gateway import _download_content_disposition
+
+        disposition = _download_content_disposition(
+            "供应商风险评估报告", "amber-vendor-risk", "grt_1"
+        )
+        self.assertIn('filename="clearlink-amber-vendor-risk.txt"', disposition)
+        self.assertNotIn("txt.txt", disposition)
+        encoded_title = urllib.parse.quote("供应商风险评估报告.txt", safe="")
+        self.assertIn(f"filename*=UTF-8''{encoded_title}", disposition)
+        self.assertNotIn("供应商风险评估报告", disposition)
+
+        with_ext = _download_content_disposition(
+            "供应商风险评估报告.txt", "amber-vendor-risk", "grt_2"
+        )
+        self.assertIn('filename="clearlink-amber-vendor-risk.txt"', with_ext)
+        self.assertNotIn("txt.txt", with_ext)
+        self.assertIn(
+            "filename*=UTF-8''"
+            + urllib.parse.quote("供应商风险评估报告.txt", safe=""),
+            with_ext,
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -10,9 +10,12 @@
 
 import _bootstrap  # noqa: F401
 
+import contextlib
 import hashlib
+import io
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -23,11 +26,14 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+from unittest import mock
 
+from clearlink import __version__ as package_version
 from clearlink.errors import (
     AuthenticationError,
     InvalidStateError,
@@ -80,7 +86,11 @@ class RemoteGatewayTestCase(unittest.TestCase):
         seed_demo(self.store, now=self.clock.now)
         self.auth = RemoteAuthStore(self.store, clock=self.clock)
         self.server = make_gateway_server(
-            "127.0.0.1", 0, db_path=self.db_path, clock=self.clock
+            "127.0.0.1",
+            0,
+            db_path=self.db_path,
+            clock=self.clock,
+            access_log=False,
         )
         port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}"
@@ -155,6 +165,21 @@ class RemoteGatewayTestCase(unittest.TestCase):
     def _alloc_rid(self) -> int:
         self._next_rid += 1
         return self._next_rid
+
+    def _start_extra_server(self, **kwargs: Any) -> str:
+        kwargs.setdefault("access_log", False)
+        server = make_gateway_server(
+            "127.0.0.1", 0, db_path=self.db_path, clock=self.clock, **kwargs
+        )
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        thread.start()
+        self.addCleanup(self._stop_server, server, thread)
+        return base_url
 
     def _mcp_call(
         self,
@@ -300,7 +325,7 @@ class RemoteGatewayTestCase(unittest.TestCase):
         self.assertEqual(claimed["user"]["clearance"], "AMBER")
         self.assertEqual(
             claimed["gateway"],
-            {"mcp_path": "/mcp", "whoami_path": "/api/whoami", "version": "1.0.0"},
+            {"mcp_path": "/mcp", "whoami_path": "/api/whoami", "version": package_version},
         )
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
         self.assertEqual(headers.get("cache-control"), "no-store")
@@ -519,17 +544,22 @@ class RemoteGatewayTestCase(unittest.TestCase):
         res2 = self.auth.revoke_token("rootadmin", claimed2["token_id"], reason="管理员吊销")
         self.assertEqual(res2["status"], "REVOKED")
 
-        # admin 创建邀请并签发 Token 后，owner（alice，非创建者且非绑定用户）也可吊销
+        # admin 创建邀请并签发 Token 后，无关 owner（alice，非创建者且非绑定用户）不得越权吊销
         admin_invite = self.auth.create_invite(
             "rootadmin", "owner-revoke-user", display_name="Owner Revoke User"
         )
         admin_claimed = self.auth.claim_invite(admin_invite["code"], label="管理员签发 Token")
         self.assertEqual(admin_claimed["user"]["id"], "owner-revoke-user")
+        with self.assertRaises(PermissionDeniedError):
+            self.auth.revoke_token(
+                "alice", admin_claimed["token_id"], reason="无关机主不得越权吊销"
+            )
+        # 创建者（admin）可正常吊销
         res_owner = self.auth.revoke_token(
-            "alice", admin_claimed["token_id"], reason="机主收回泄露凭据"
+            "rootadmin", admin_claimed["token_id"], reason="创建者管理员收回凭据"
         )
         self.assertEqual(res_owner["status"], "REVOKED")
-        self.assertEqual(res_owner["revoked_by"], "alice")
+        self.assertEqual(res_owner["revoked_by"], "rootadmin")
         with self.assertRaises(AuthenticationError):
             self.auth.authenticate_token(admin_claimed["token"])
 
@@ -581,7 +611,7 @@ class RemoteGatewayTestCase(unittest.TestCase):
             {
                 "status": "ok",
                 "service": "clearlink-gateway",
-                "version": "1.0.0",
+                "version": package_version,
                 "protocol": "mcp-http-jsonrpc",
             },
         )
@@ -639,7 +669,7 @@ class RemoteGatewayTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "clearlink")
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "1.0.0")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], package_version)
 
         # 2) notifications/initialized -> 202 accepted
         status, resp, _ = self._mcp_call(
@@ -811,7 +841,11 @@ class RemoteGatewayTestCase(unittest.TestCase):
         # 非法 JSON / 缺少字段 -> 400
         # 注意：配对限流已满，这里换新服务验证 400 分支
         extra_server = make_gateway_server(
-            "127.0.0.1", 0, db_path=self.db_path, clock=self.clock
+            "127.0.0.1",
+            0,
+            db_path=self.db_path,
+            clock=self.clock,
+            access_log=False,
         )
         extra_url = f"http://127.0.0.1:{extra_server.server_address[1]}"
         extra_thread = threading.Thread(
@@ -860,10 +894,380 @@ class RemoteGatewayTestCase(unittest.TestCase):
         # 滑动窗口：最早的一次过期后恢复一个名额
         self.assertTrue(limiter.allow("ip-a", now=61.0))
         self.assertFalse(limiter.allow("ip-a", now=62.0))
+        # is_limited 非消费式预检：达到上限返回 True 且不增加计数/可用于前置拦截
+        self.assertFalse(limiter.is_limited("ip-c", now=0.0))
+        for _ in range(2):
+            self.assertTrue(limiter.allow("ip-c", now=0.0))
+        self.assertTrue(limiter.is_limited("ip-c", now=10.0))
+        self.assertTrue(limiter.is_limited("ip-c", now=10.0))
+        # 窗口过期后恢复可用
+        self.assertFalse(limiter.is_limited("ip-c", now=61.0))
         # limit <= 0 表示不限流
         unlimited = _RateLimiter(limit=0, window_seconds=60)
+        self.assertFalse(unlimited.is_limited("ip-c", now=0.0))
         for _ in range(5):
             self.assertTrue(unlimited.allow("ip-c", now=0.0))
+
+    def test_per_token_rate_limit_whoami_and_mcp_without_leaking_token(self) -> None:
+        _, claimed = self._invite_and_claim(
+            "rate-limit-user", display_name="Rate Limit User"
+        )
+        token = claimed["token"]
+        base_url = self._start_extra_server(whoami_rate_limit=2, mcp_rate_limit=2)
+
+        # /api/whoami：默认按 token_id 限流，前 2 次 200，第 3 次 429
+        for _ in range(2):
+            status, body, headers = self._http(
+                "GET", "/api/whoami", token=token, base_url=base_url
+            )
+            self.assertEqual(status, 200)
+            self.assertRegex(headers.get("x-request-id", ""), r"^req_[0-9a-f]{12}$")
+        status, body, headers = self._http(
+            "GET", "/api/whoami", token=token, base_url=base_url
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(body["error"]["code"], "RATE_LIMITED")
+        self.assertTrue(headers.get("retry-after"))
+        self.assertIn("x-request-id", headers)
+        self.assertNotIn(token, json.dumps(body, ensure_ascii=False))
+        self.assertNotIn(token, json.dumps(headers, ensure_ascii=False))
+
+        # /mcp：前 2 次 200，第 3 次 429 + Retry-After + RATE_LIMITED，且不回显 Token
+        mcp_message = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {},
+        }
+        for _ in range(2):
+            status, body, headers = self._http(
+                "POST",
+                "/mcp",
+                json_body=mcp_message,
+                token=token,
+                base_url=base_url,
+            )
+            self.assertEqual(status, 200, body)
+            self.assertRegex(headers.get("x-request-id", ""), r"^req_[0-9a-f]{12}$")
+        status, body, headers = self._http(
+            "POST",
+            "/mcp",
+            json_body=mcp_message,
+            token=token,
+            base_url=base_url,
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(body["error"]["code"], "RATE_LIMITED")
+        self.assertTrue(headers.get("retry-after"))
+        self.assertNotIn(token, json.dumps(body, ensure_ascii=False))
+
+        # 配置为 0 表示禁用按 Token 限流
+        unlimited_url = self._start_extra_server(
+            whoami_rate_limit=0, mcp_rate_limit=0
+        )
+        for _ in range(4):
+            status, _, _ = self._http(
+                "GET", "/api/whoami", token=token, base_url=unlimited_url
+            )
+            self.assertEqual(status, 200)
+
+    def test_x_request_id_and_500_redacted_logging(self) -> None:
+        # 正常响应也带 X-Request-Id
+        status, _, headers = self._http("GET", "/healthz")
+        self.assertEqual(status, 200)
+        request_id = headers.get("x-request-id", "")
+        self.assertRegex(request_id, r"^req_[0-9a-f]{12}$")
+
+        from clearlink import gateway as gateway_module
+
+        secret_token = "cltok_log_redaction_secret_123456"
+        secret_query = "query_token_secret"
+        stderr_buf = io.StringIO()
+        with mock.patch.object(
+            gateway_module.ClearLinkGatewayRequestHandler,
+            "_route_get",
+            side_effect=RuntimeError("内部细节 " + secret_token),
+        ):
+            with contextlib.redirect_stderr(stderr_buf):
+                status, body, headers = self._http(
+                    "GET",
+                    f"/api/whoami?token={secret_query}&extra=1",
+                    token=secret_token,
+                    headers={"Cookie": "session=super_secret_cookie"},
+                )
+        self.assertEqual(status, 500)
+        self.assertEqual(body["error"]["code"], "INTERNAL_ERROR")
+        body_request_id = body["error"].get("request_id")
+        self.assertRegex(body_request_id or "", r"^req_[0-9a-f]{12}$")
+        self.assertEqual(body_request_id, headers.get("x-request-id"))
+
+        log_text = stderr_buf.getvalue()
+        lines = [line for line in log_text.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, msg=log_text)
+        entry = json.loads(lines[0])
+        self.assertEqual(entry["request_id"], body_request_id)
+        self.assertEqual(entry["method"], "GET")
+        self.assertEqual(entry["path"], "/api/whoami")
+        self.assertEqual(entry["error"], "RuntimeError")
+        for forbidden in (
+            secret_token,
+            secret_query,
+            "super_secret_cookie",
+            "内部细节",
+            "Authorization",
+        ):
+            self.assertNotIn(forbidden, log_text)
+            self.assertNotIn(forbidden, json.dumps(body, ensure_ascii=False))
+
+    def test_trusted_proxies_env_controls_forwarded_header_trust(self) -> None:
+        old_env = os.environ.pop("CLEARLINK_TRUSTED_PROXIES", None)
+        try:
+            default_url = self._start_extra_server(auth_failure_limit=2)
+        finally:
+            if old_env is not None:
+                os.environ["CLEARLINK_TRUSTED_PROXIES"] = old_env
+
+        # 未设置环境变量：保持兼容，仅信任回环反代（不同 XFF 分属不同限流桶）
+        for _ in range(2):
+            status, _, _ = self._http(
+                "GET",
+                "/api/whoami",
+                token="cltok_invalid_xff",
+                headers={"X-Forwarded-For": "198.51.100.10"},
+                base_url=default_url,
+            )
+            self.assertEqual(status, 401)
+        status, body, _ = self._http(
+            "GET",
+            "/api/whoami",
+            token="cltok_invalid_xff",
+            headers={"X-Forwarded-For": "198.51.100.10"},
+            base_url=default_url,
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(body["error"]["code"], "RATE_LIMITED")
+        status, _, _ = self._http(
+            "GET",
+            "/api/whoami",
+            token="cltok_invalid_xff",
+            headers={"X-Forwarded-For": "198.51.100.11"},
+            base_url=default_url,
+        )
+        self.assertEqual(status, 401)
+
+        # 设置 CLEARLINK_TRUSTED_PROXIES 后仅匹配来源 IP 才信任转发头：
+        # 127.0.0.1 不在 10.0.0.0/8 中，因此伪造的 XFF 被忽略，共享同一回环桶
+        with mock.patch.dict(
+            os.environ,
+            {"CLEARLINK_TRUSTED_PROXIES": "10.0.0.0/8, not-an-ip"},
+            clear=False,
+        ):
+            restricted_url = self._start_extra_server(auth_failure_limit=2)
+        for index in range(2):
+            status, _, _ = self._http(
+                "GET",
+                "/api/whoami",
+                token="cltok_invalid_restricted",
+                headers={"X-Forwarded-For": f"198.51.100.{20 + index}"},
+                base_url=restricted_url,
+            )
+            self.assertEqual(status, 401)
+        status, body, _ = self._http(
+            "GET",
+            "/api/whoami",
+            token="cltok_invalid_restricted",
+            headers={"X-Forwarded-For": "198.51.100.99"},
+            base_url=restricted_url,
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(body["error"]["code"], "RATE_LIMITED")
+
+    def test_proxy_header_canonical_xff_prioritized_and_blocks_spoofing(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLEARLINK_TRUSTED_PROXIES", None)
+            os.environ.pop("CLEARLINK_TRUSTED_PROXY_HEADER", None)
+            base_url = self._start_extra_server(auth_failure_limit=2)
+
+            # 多段 XFF：按规范从右向左取最近非受信客户端（203.0.113.77），
+            # 客户端在左侧伪造不同首段不得绕过分桶
+            for fake_left in ("198.51.100.1", "198.51.100.2"):
+                status, _, _ = self._http(
+                    "GET",
+                    "/api/whoami",
+                    token="cltok_invalid_xff_chain",
+                    headers={
+                        "X-Forwarded-For": f"{fake_left}, 203.0.113.77"
+                    },
+                    base_url=base_url,
+                )
+                self.assertEqual(status, 401)
+            status, body, _ = self._http(
+                "GET",
+                "/api/whoami",
+                token="cltok_invalid_xff_chain",
+                headers={
+                    "X-Forwarded-For": "198.51.100.3, 203.0.113.77"
+                },
+                base_url=base_url,
+            )
+            self.assertEqual(status, 429)
+            self.assertEqual(body["error"]["code"], "RATE_LIMITED")
+
+            # 伪造 CF-Connecting-IP 不能覆盖真实 XFF 尾部客户端 IP
+            status, body, _ = self._http(
+                "GET",
+                "/api/whoami",
+                token="cltok_invalid_forged_cf",
+                headers={
+                    "X-Forwarded-For": "203.0.113.77",
+                    "CF-Connecting-IP": "198.51.100.200",
+                },
+                base_url=base_url,
+            )
+            self.assertEqual(status, 429)
+            self.assertEqual(body["error"]["code"], "RATE_LIMITED")
+
+            # 不同真实客户端（不同 XFF 尾部）独立计数
+            status, _, _ = self._http(
+                "GET",
+                "/api/whoami",
+                token="cltok_invalid_other_client",
+                headers={
+                    "X-Forwarded-For": "198.51.100.4, 203.0.113.88",
+                    "CF-Connecting-IP": "198.51.100.200",
+                },
+                base_url=base_url,
+            )
+            self.assertEqual(status, 401)
+
+            # 无 XFF 时回退 X-Real-IP（优先于 CF-Connecting-IP）
+            for _ in range(2):
+                status, _, _ = self._http(
+                    "GET",
+                    "/api/whoami",
+                    token="cltok_invalid_xreal",
+                    headers={
+                        "X-Real-IP": "203.0.113.60",
+                        "CF-Connecting-IP": "198.51.100.70",
+                    },
+                    base_url=base_url,
+                )
+                self.assertEqual(status, 401)
+            status, body, _ = self._http(
+                "GET",
+                "/api/whoami",
+                token="cltok_invalid_xreal",
+                headers={
+                    "X-Real-IP": "203.0.113.60",
+                    "CF-Connecting-IP": "198.51.100.71",
+                },
+                base_url=base_url,
+            )
+            self.assertEqual(status, 429)
+            self.assertEqual(body["error"]["code"], "RATE_LIMITED")
+
+        # 配置受信代理 CIDR 后：右向左跳过受信代理跳点，取最近非受信真实客户端
+        with mock.patch.dict(
+            os.environ,
+            {"CLEARLINK_TRUSTED_PROXIES": "127.0.0.0/8, 10.0.0.0/8"},
+            clear=False,
+        ):
+            os.environ.pop("CLEARLINK_TRUSTED_PROXY_HEADER", None)
+            chained_url = self._start_extra_server(auth_failure_limit=2)
+        for last_proxy, fake_left in (
+            ("10.0.0.5", "198.51.100.1"),
+            ("10.0.0.6", "198.51.100.2"),
+        ):
+            status, _, _ = self._http(
+                "GET",
+                "/api/whoami",
+                token="cltok_invalid_trusted_chain",
+                headers={
+                    "X-Forwarded-For": f"{fake_left}, 203.0.113.50, {last_proxy}"
+                },
+                base_url=chained_url,
+            )
+            self.assertEqual(status, 401)
+        status, body, _ = self._http(
+            "GET",
+            "/api/whoami",
+            token="cltok_invalid_trusted_chain",
+            headers={
+                "X-Forwarded-For": "198.51.100.9, 203.0.113.50, 10.0.0.7"
+            },
+            base_url=chained_url,
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(body["error"]["code"], "RATE_LIMITED")
+        status, _, _ = self._http(
+            "GET",
+            "/api/whoami",
+            token="cltok_invalid_trusted_chain",
+            headers={
+                "X-Forwarded-For": "198.51.100.9, 203.0.113.51, 10.0.0.5"
+            },
+            base_url=chained_url,
+        )
+        self.assertEqual(status, 401)
+
+        # 显式配置 CLEARLINK_TRUSTED_PROXY_HEADER=cf-connecting-ip 时允许 CF 头优先
+        with mock.patch.dict(
+            os.environ,
+            {"CLEARLINK_TRUSTED_PROXY_HEADER": "cf-connecting-ip"},
+            clear=False,
+        ):
+            os.environ.pop("CLEARLINK_TRUSTED_PROXIES", None)
+            cf_url = self._start_extra_server(auth_failure_limit=2)
+        for xff_value in ("203.0.113.10", "203.0.113.11"):
+            status, _, _ = self._http(
+                "GET",
+                "/api/whoami",
+                token="cltok_invalid_cf_explicit",
+                headers={
+                    "X-Forwarded-For": xff_value,
+                    "CF-Connecting-IP": "198.51.100.80",
+                },
+                base_url=cf_url,
+            )
+            self.assertEqual(status, 401)
+        status, body, _ = self._http(
+            "GET",
+            "/api/whoami",
+            token="cltok_invalid_cf_explicit",
+            headers={
+                "X-Forwarded-For": "203.0.113.99",
+                "CF-Connecting-IP": "198.51.100.80",
+            },
+            base_url=cf_url,
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(body["error"]["code"], "RATE_LIMITED")
+
+    def test_concurrency_limit_returns_503_fast(self) -> None:
+        base_url = self._start_extra_server(max_concurrent_requests=1)
+        port = int(base_url.rsplit(":", 1)[1])
+        slow_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        self.addCleanup(slow_sock.close)
+        # 只发送不完整请求头，占满唯一并发槽位
+        slow_sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        time.sleep(0.25)
+
+        status, body, headers = self._http(
+            "GET", "/healthz", base_url=base_url, timeout=3.0
+        )
+        self.assertEqual(status, 503)
+        self.assertTrue(headers.get("retry-after"))
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        self.assertIn("x-request-id", headers)
+        self.assertIn("error", body)
+
+        slow_sock.close()
+        time.sleep(0.25)
+        status2, body2, _ = self._http(
+            "GET", "/healthz", base_url=base_url, timeout=3.0
+        )
+        self.assertEqual(status2, 200)
+        self.assertEqual(body2["service"], "clearlink-gateway")
 
     def test_non_loopback_requires_tls_or_explicit_opt_in(self) -> None:
         expected_message = (
@@ -920,6 +1324,99 @@ class RemoteGatewayTestCase(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         self.assertTrue(run_mock.call_args.kwargs["allow_insecure_http"])
+
+    def test_structured_access_log_uses_resolved_client_ip_and_redacts_secrets(self) -> None:
+        from clearlink import gateway as gateway_module
+
+        # 版本号统一引用包 __version__
+        self.assertEqual(gateway_module.GATEWAY_VERSION, package_version)
+        self.assertEqual(
+            gateway_module.ClearLinkGatewayRequestHandler.server_version,
+            f"ClearLinkGateway/{package_version}",
+        )
+
+        log_url = self._start_extra_server(
+            access_log=True,
+            trusted_proxies="127.0.0.1/32",
+            auth_failure_limit=0,
+            whoami_rate_limit=0,
+            mcp_rate_limit=0,
+        )
+        secret_token = "cltok_access_log_secret_marker_123456"
+        secret_pair = "clpair_access_log_pair_marker_654321"
+        secret_claim = "clsec_access_log_claim_marker_987654"
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            status, body, headers = self._http(
+                "GET",
+                f"/healthz?token={secret_token}&invite={secret_pair}&code={secret_claim}",
+                headers={
+                    "CF-Connecting-IP": "203.0.113.9",
+                    "Authorization": "Bearer " + secret_token,
+                    "Cookie": "clearlink_portal_token=" + secret_token,
+                },
+                base_url=log_url,
+            )
+        self.assertEqual(status, 200, body)
+        log_text = stderr_buf.getvalue()
+        lines = [line for line in log_text.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, msg=log_text)
+        entry = json.loads(lines[0])
+        self.assertEqual(entry["event"], "gateway_access")
+        self.assertEqual(entry["client_ip"], "203.0.113.9")
+        self.assertEqual(entry["method"], "GET")
+        self.assertEqual(entry["path"], "/healthz")
+        self.assertEqual(entry["status"], 200)
+        self.assertEqual(entry["request_id"], headers.get("x-request-id"))
+        self.assertIn("duration_ms", entry)
+        self.assertRegex(entry["timestamp"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+        self.assertIn("client_ip=203.0.113.9", log_text)
+        self.assertIn("request_id=" + headers.get("x-request-id", ""), log_text)
+        self.assertIn("path=/healthz", log_text)
+        self.assertNotIn("?", log_text)
+        for forbidden in (
+            secret_token,
+            secret_pair,
+            secret_claim,
+            "cltok_",
+            "clpair_",
+            "clsec_",
+            "Authorization",
+            "Cookie",
+        ):
+            self.assertNotIn(forbidden, log_text)
+
+        # access_log=False 可静音访问日志
+        muted_url = self._start_extra_server(access_log=False)
+        muted_buf = io.StringIO()
+        with contextlib.redirect_stderr(muted_buf):
+            status, _body, _headers = self._http("GET", "/healthz", base_url=muted_url)
+        self.assertEqual(status, 200)
+        self.assertEqual(muted_buf.getvalue(), "")
+
+    def test_download_disposition_uses_semantic_ascii_fallback_for_chinese_title(self) -> None:
+        from clearlink.gateway import _download_content_disposition
+
+        disposition = _download_content_disposition(
+            "供应商风险评估报告", "amber-vendor-risk", "grt_fallback_1"
+        )
+        self.assertIn('filename="clearlink-amber-vendor-risk.txt"', disposition)
+        self.assertNotIn("txt.txt", disposition)
+        self.assertIn(
+            "filename*=UTF-8''"
+            + urllib.parse.quote("供应商风险评估报告.txt", safe=""),
+            disposition,
+        )
+        disposition2 = _download_content_disposition(
+            "供应商风险评估报告.txt", "amber-vendor-risk", "grt_fallback_2"
+        )
+        self.assertIn('filename="clearlink-amber-vendor-risk.txt"', disposition2)
+        self.assertNotIn("txt.txt", disposition2)
+        self.assertIn(
+            "filename*=UTF-8''"
+            + urllib.parse.quote("供应商风险评估报告.txt", safe=""),
+            disposition2,
+        )
 
     def test_tls_slow_client_does_not_block_accept_loop(self) -> None:
         cert_path, key_path = self._create_self_signed_cert()

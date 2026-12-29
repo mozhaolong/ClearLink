@@ -4,7 +4,7 @@
 - 传输：按行分隔的 JSON-RPC 2.0（stdin 每行一个 JSON，stdout 每行仅输出协议 JSON）。
 - 日志：一律写 stderr，避免污染 stdout 协议流。
 - 方法：initialize、notifications/initialized、ping、tools/list、tools/call。
-- 工具：按 docs/protocol/01-approval-engine.md R10 暴露协作与审批工具（含授权吊销与通知列表）。
+- 工具：按 docs/specs/01-approval-engine.md R10 暴露协作与审批工具（含授权吊销与通知列表）。
 - 安全：工具层只透传参数给 ClearLinkService；业务错误返回结构化错误 JSON（isError=true），
   未预期异常只返回安全提示，不泄露内部细节、原文敏感值或密钥。
 """
@@ -17,13 +17,14 @@ import os
 import sys
 from typing import Any, Callable, Dict, IO, List, Optional, Tuple, Union
 
+from . import __version__
 from .config import get_db_path
 from .errors import ClearLinkError, ValidationError
 from .service import ClearLinkService
 from .store import Store
 
 SERVER_NAME = "clearlink"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = __version__
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
 _MODE_ENUM = ["summary", "excerpt", "redacted", "original"]
@@ -63,6 +64,17 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "enum": ["GREEN", "AMBER"],
                     "description": "可选分区过滤；红色区不进入目录",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "可选分页大小（正整数；不传默认返回全部）",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "可选分页偏移（非负整数，默认 0）",
                 },
             },
         },
@@ -156,12 +168,23 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": "PENDING",
                     "description": "PENDING（默认）或 ALL",
                 },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "可选分页大小（正整数；不传默认返回全部）",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "可选分页偏移（非负整数，默认 0）",
+                },
             },
         },
     },
     {
         "name": "clearlink_decide_batch",
-        "description": "机主对审批请求一次性批量决策：必须覆盖全部待审批条目；批准后统一按原文（original）发放授权，可指定授权有效期（默认 7 天，60 秒 ~ 90 天），并可随时吊销。",
+        "description": "机主对审批请求一次性批量决策：必须覆盖全部待审批条目；不传 approved_mode 默认按原文（original）发放授权，显式传入 summary/excerpt/redacted/original 则按所选形态签发并降级释放；支持仅本次授权（one_time）与锁定审批时版本（pin_content_hash），可指定授权有效期（默认 7 天，60 秒 ~ 90 天），并可随时吊销。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -194,7 +217,17 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                             "approved_mode": {
                                 "type": "string",
                                 "enum": _MODE_ENUM,
-                                "description": "兼容字段（可选）：旧客户端传入时仍校验枚举合法性；批准后统一按原文发放",
+                                "description": "释放形态（可选）：不传默认原文 original；显式传入 summary/excerpt/redacted/original 则按所选形态签发并降级释放（redacted 经 DLP 脱敏，summary/excerpt 不含敏感原文）",
+                            },
+                            "one_time": {
+                                "type": "boolean",
+                                "default": False,
+                                "description": "可选：true 表示仅本次授权（uses_left=1，兑换一次后置 USED）；默认 false 为不限次数",
+                            },
+                            "pin_content_hash": {
+                                "type": "boolean",
+                                "default": False,
+                                "description": "可选：true 表示锁定审批时内容版本，资源内容更新后授权自动撤销并拒绝放行",
                             },
                             "grant_ttl_seconds": {
                                 "type": "integer",
@@ -217,7 +250,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "clearlink_fetch_grant",
-        "description": "被授权人兑换授权（默认一周内有效、不限次数；资源内容修改后仍有效），批准后按原文返回内容。",
+        "description": "被授权人兑换授权：按授权形态返回内容（默认原文；一次性授权兑换后置 USED；锁定版本授权在资源内容变更后拒绝放行）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -321,6 +354,17 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "enum": ["issued", "received"],
                     "description": "可选范围过滤：issued 仅自己签发的 / received 仅授予给自己的",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "可选分页大小（正整数；不传默认返回全部）",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "可选分页偏移（非负整数，默认 0）",
                 },
             },
         },
@@ -431,7 +475,11 @@ def _tool_whoami(service: ClearLinkService, args: Dict[str, Any]) -> Dict[str, A
 def _tool_search_catalog(service: ClearLinkService, args: Dict[str, Any]) -> Dict[str, Any]:
     query = _optional_str(args, "query", "") or ""
     zone = _optional_str(args, "zone", None)
-    return service.search_catalog(query=query, zone=zone)
+    limit = args.get("limit")
+    offset = args.get("offset", 0)
+    if offset is None:
+        offset = 0
+    return service.search_catalog(query=query, zone=zone, limit=limit, offset=offset)
 
 
 def _tool_get_wiki(service: ClearLinkService, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -456,7 +504,11 @@ def _tool_check_request(service: ClearLinkService, args: Dict[str, Any]) -> Dict
 
 def _tool_list_approvals(service: ClearLinkService, args: Dict[str, Any]) -> Dict[str, Any]:
     status = _optional_str(args, "status", "PENDING") or "PENDING"
-    return service.list_approvals(status=status)
+    limit = args.get("limit")
+    offset = args.get("offset", 0)
+    if offset is None:
+        offset = 0
+    return service.list_approvals(status=status, limit=limit, offset=offset)
 
 
 def _tool_decide_batch(service: ClearLinkService, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -500,7 +552,11 @@ def _tool_audit_tail(service: ClearLinkService, args: Dict[str, Any]) -> Dict[st
 def _tool_list_grants(service: ClearLinkService, args: Dict[str, Any]) -> Dict[str, Any]:
     status = _optional_str(args, "status", None)
     scope = _optional_str(args, "scope", None)
-    return service.list_grants(status=status, scope=scope)
+    limit = args.get("limit")
+    offset = args.get("offset", 0)
+    if offset is None:
+        offset = 0
+    return service.list_grants(status=status, scope=scope, limit=limit, offset=offset)
 
 
 def _tool_revoke_grant(service: ClearLinkService, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -586,24 +642,77 @@ def _tool_result(payload: Dict[str, Any], *, is_error: bool) -> Dict[str, Any]:
     }
 
 
+_ERROR_GUIDANCE: Dict[str, tuple] = {
+    "INTERNAL_ERROR": (True, "服务内部错误，可稍后重试；若持续失败请查看服务端日志"),
+    "VALIDATION_ERROR": (False, "请检查参数名、类型与取值范围后修正再调用"),
+    "UNAUTHENTICATED": (False, "请确认当前 MCP 会话绑定的用户已注册并重新启动服务"),
+    "PERMISSION_DENIED": (False, "当前用户无权执行该操作，请切换为对应机主或请求方身份"),
+    "NOT_FOUND": (False, "目标不存在，请先列出目录/请求/授权确认正确的 ID"),
+    "APPROVAL_REQUIRED": (False, "请先通过 clearlink_request_access 提交批量申请，获批后再读取"),
+    "COMPANY_APPROVAL_REQUIRED": (False, "红色区需走公司审批系统，本地网关不释放"),
+    "INSUFFICIENT_CLEARANCE": (False, "当前用户 clearance 不足，请联系管理员或机主"),
+    "INVALID_STATE": (False, "当前状态不允许该操作，请先查询请求或授权最新状态"),
+    "GRANT_INVALID": (False, "请检查授权状态/有效期；必要时重新提交访问申请"),
+    "STALE_RESOURCE": (False, "资源或授权快照已变化，请重新提交访问申请"),
+}
+
+
+def _error_guidance(code: str) -> tuple:
+    if code in _ERROR_GUIDANCE:
+        return _ERROR_GUIDANCE[code]
+    return (False, "请根据错误信息修正调用方式，必要时联系机主")
+
+
+def _with_error_guidance(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """为工具错误响应统一补充 retryable 与面向 LLM 的 hint，保留原有 error/code/message。"""
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        error = {
+            "code": "INTERNAL_ERROR",
+            "message": "工具执行失败：服务内部错误",
+            "details": {},
+        }
+        payload = {"error": error}
+    code = str(error.get("code") or "INTERNAL_ERROR")
+    retryable, hint = _error_guidance(code)
+    error["retryable"] = retryable
+    error["hint"] = hint
+    payload["retryable"] = retryable
+    payload["hint"] = hint
+    return payload
+
+
 def _internal_error_result() -> Dict[str, Any]:
     return _tool_result(
-        {
-            "error": {
-                "code": "INTERNAL_ERROR",
-                "message": "工具执行失败：服务内部错误",
-                "details": {},
+        _with_error_guidance(
+            {
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "工具执行失败：服务内部错误",
+                    "details": {},
+                }
             }
-        },
+        ),
         is_error=True,
     )
 
 
-def _error_response(req_id: Any, code: int, message: str) -> Dict[str, Any]:
+def _error_response(
+    req_id: Any, code: int, message: str, *, retryable: Optional[bool] = None, hint: Optional[str] = None
+) -> Dict[str, Any]:
+    if retryable is None:
+        retryable = code == -32603
+    if hint is None:
+        hint = "请修正 JSON-RPC 请求格式或参数后重试" if code != -32603 else "服务内部错误，可稍后重试"
     return {
         "jsonrpc": "2.0",
         "id": req_id,
-        "error": {"code": code, "message": message},
+        "error": {
+            "code": code,
+            "message": message,
+            "retryable": bool(retryable),
+            "hint": hint,
+        },
     }
 
 
@@ -654,7 +763,7 @@ def _handle_tools_call(params: Dict[str, Any], service_source: ServiceSource) ->
         return _tool_result(result, is_error=False)
     except ClearLinkError as exc:
         # to_dict 仅包含 code/message/details，核心错误不携带原文敏感值或密钥
-        return _tool_result(exc.to_dict(), is_error=True)
+        return _tool_result(_with_error_guidance(exc.to_dict()), is_error=True)
     except Exception as exc:  # noqa: BLE001 - 统一转为安全错误，防止服务崩溃
         try:
             print(

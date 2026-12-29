@@ -4,7 +4,7 @@
 
 > **验证边界（请先读）**
 > - OpenCode 端到端已于 2026-12-23 用 `opencode-ai@1.19.6`（隔离 XDG 沙箱、模型 `opencode-go/deepseek-v4.1-flash`）完成真实双身份联调（Bob 申请 → Alice 审批 → Bob 兑换）；工具在 OpenCode 中显示为 `clearlink_clearlink_*`。复现需要能访问 `opencode-go` 的 OpenCode 凭据，不纳入零依赖单元测试；MCP 服务另有 stdio JSON-RPC 协议测试覆盖。若你的 OpenCode 版本/全局配置不同，请以实际工具列表为准。
-> - A2A 桥是**最小子集**，**未运行官方 A2A TCK，不是完整 A2A 实现**；仅用于本地演示与测试，规范草案见 [`docs/protocol/02-a2a-data-governance-extension.md`](protocol/02-a2a-data-governance-extension.md)。
+> - A2A 桥是**最小子集**，**未运行官方 A2A TCK，不是完整 A2A 实现**；仅用于本地演示与测试，规范草案见 [`docs/protocol/02-a2a-data-governance-extension.md`](specs/02-a2a-data-governance-extension.md)。
 > - 所有敏感演示值都是虚构种子数据；**不要把 `.env`、API key 或真实机密放进配置/仓库**。
 
 假设仓库位于 `<repo-root>`。若你的路径不同，请相应替换命令与 `opencode.json` 里的路径。
@@ -271,5 +271,5 @@ $getResp | ConvertTo-Json -Depth 12
 
 - 项目总览与安全模型：[`README.md`](../README.md)
 - OpenCode 示例配置说明：[`examples/opencode/README.md`](../examples/opencode/README.md)
-- 核心规格：[`docs/protocol/01-approval-engine.md`](protocol/01-approval-engine.md)
-- A2A 数据治理扩展草案：[`docs/protocol/02-a2a-data-governance-extension.md`](protocol/02-a2a-data-governance-extension.md)
+- 核心规格：[`docs/protocol/01-approval-engine.md`](specs/01-approval-engine.md)
+- A2A 数据治理扩展草案：[`docs/protocol/02-a2a-data-governance-extension.md`](specs/02-a2a-data-governance-extension.md)

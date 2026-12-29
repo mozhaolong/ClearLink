@@ -109,6 +109,40 @@ class BatchApprovalTests(DemoTestCase):
             ],
         )
 
+    def test_batch_request_preserves_submission_order_independent_of_item_ids(self):
+        order = ["amber-vendor-risk", "amber-hiring-plan", "amber-q3-budget"]
+        items = [
+            {"resource_id": resource_id, "requested_mode": "summary", "reason": f"顺序测试-{idx}"}
+            for idx, resource_id in enumerate(order)
+        ]
+        for round_idx in range(4):
+            with self.subTest(round=round_idx):
+                created = self.bob.request_access(
+                    purpose=f"批量顺序回归测试-{round_idx}",
+                    items=[dict(item) for item in items],
+                )
+                self.assertEqual(len(created["requests"]), 1)
+                req = created["requests"][0]
+                request_id = req["request_id"]
+                self.assertEqual([it["resource_id"] for it in req["items"]], order)
+
+                checked = self.bob.check_request(request_id)
+                self.assertEqual([it["resource_id"] for it in checked["items"]], order)
+
+                pending = self.alice.list_approvals("PENDING")
+                listed = next(r for r in pending["requests"] if r["request_id"] == request_id)
+                self.assertEqual([it["resource_id"] for it in listed["items"]], order)
+
+                decided = self.alice.decide_batch(
+                    request_id,
+                    [
+                        {"item_id": it["item_id"], "decision": "approve", "approved_mode": "summary"}
+                        for it in req["items"]
+                    ],
+                )
+                self.assertEqual([it["resource_id"] for it in decided["items"]], order)
+                self.assertEqual([g["resource_id"] for g in decided["grants"]], order)
+
     def test_batch_request_and_owner_approval_end_to_end(self):
         created = self._create_batch()
         self.assertEqual(len(created["requests"]), 1)
@@ -164,34 +198,39 @@ class BatchApprovalTests(DemoTestCase):
         self.assertIsNotNone(vendor_grant)
         self.assertIsNone(cbi["amber-hiring-plan"]["grant_id"])
 
-        # 被授权人兑换：批准后按原文发放；一周内不限次数
+        # 被授权人兑换：显式 redacted 按脱敏全文发放；一周内不限次数
         budget_out = self.bob.fetch_grant(budget_grant)
-        self.assertEqual(budget_out["mode"], "original")
+        self.assertEqual(budget_out["mode"], "redacted")
+        self.assertEqual(budget_out["effective_mode"], "redacted")
         self.assertEqual(budget_out["uses_left"], models.GRANT_UNLIMITED_USES)
         self.assertTrue(budget_out["unlimited"])
+        self.assertFalse(budget_out["one_time"])
+        self.assertFalse(budget_out["pin_content_hash"])
         content = budget_out["content"]
         self.assertIn("服务器采购", content)
         self.assertIn("12 万元", content)
-        self.assertIn("zhangwei@example.com", content)
-        self.assertIn("sk-demo-1234567890abcdef", content)
+        self.assertIn("[REDACTED:EMAIL]", content)
+        for secret in RAW_SECRETS:
+            self.assertNotIn(secret, content)
         findings = budget_out["manifest"]["dlp_findings"]
         for t in ("email", "phone", "id_card", "bank_card", "api_key"):
             self.assertIn(t, findings)
-        self.assertEqual(budget_out["manifest"]["mode"], "original")
-        self.assertFalse(budget_out["manifest"]["transform"]["redacted"])
+        self.assertEqual(budget_out["manifest"]["mode"], "redacted")
+        self.assertTrue(budget_out["manifest"]["transform"]["redacted"])
 
         # 二次兑换仍然成功（不限次数）
         again = self.bob.fetch_grant(budget_grant)
         self.assertEqual(again["content"], content)
-        self.assertEqual(again["mode"], "original")
+        self.assertEqual(again["mode"], "redacted")
 
-        # 批准后均按原文发放
+        # 显式 summary 按 Wiki 受控摘要释放，不泄露原文敏感值
         vendor_out = self.bob.fetch_grant(vendor_grant)
-        self.assertEqual(vendor_out["mode"], "original")
-        self.assertIn("星河云服务有限公司", vendor_out["content"])
-        self.assertIn("15 万元", vendor_out["content"])
-        self.assertIn("lina@vendor-example.com", vendor_out["content"])
-        self.assertEqual(vendor_out["manifest"]["transform"]["source"], "original")
+        self.assertEqual(vendor_out["mode"], "summary")
+        self.assertEqual(vendor_out["manifest"]["mode"], "summary")
+        self.assertEqual(vendor_out["manifest"]["transform"]["source"], "wiki_v1")
+        self.assertTrue(vendor_out["manifest"]["transform"]["redacted"])
+        self.assertNotIn("lina@vendor-example.com", vendor_out["content"])
+        self.assertNotIn("13900139000", vendor_out["content"])
 
         # 其他用户不能兑换
         created2 = self.bob.request_access(
@@ -209,7 +248,7 @@ class BatchApprovalTests(DemoTestCase):
         with self.assertRaises(PermissionDeniedError):
             self.alice.fetch_grant(grant2)
 
-    def test_approval_always_releases_original(self):
+    def test_approval_explicit_mode_and_default_original(self):
         created = self.bob.request_access(
             purpose="预算摘要申请",
             items=[{"resource_id": "amber-q3-budget", "requested_mode": "summary"}],
@@ -224,14 +263,34 @@ class BatchApprovalTests(DemoTestCase):
             )
         still = self.alice.list_approvals("PENDING")
         self.assertEqual(still["count"], 1)
+        # 显式 summary 按摘要释放，不泄露原文敏感值
         decided = self.alice.decide_batch(
             req["request_id"],
             [{"item_id": item_id, "decision": "approve", "approved_mode": "summary"}],
         )
-        self.assertEqual(decided["items"][0]["approved_mode"], "original")
+        self.assertEqual(decided["items"][0]["approved_mode"], "summary")
+        self.assertEqual(decided["items"][0]["effective_mode"], "summary")
+        self.assertEqual(decided["grants"][0]["mode"], "summary")
+        self.assertEqual(decided["grants"][0]["effective_mode"], "summary")
         out = self.bob.fetch_grant(decided["grants"][0]["grant_id"])
-        self.assertEqual(out["mode"], "original")
-        self.assertIn("zhangwei@example.com", out["content"])
+        self.assertEqual(out["mode"], "summary")
+        self.assertNotIn("zhangwei@example.com", out["content"])
+        assert_no_secrets(self, out["content"])
+
+        # 不传 approved_mode（或传空字符串）默认按原文 original 发放，保持低摩擦兼容
+        created2 = self.bob.request_access(
+            purpose="默认原文申请",
+            items=[{"resource_id": "amber-q3-budget", "requested_mode": "summary"}],
+        )
+        req2 = created2["requests"][0]
+        decided2 = self.alice.decide_batch(
+            req2["request_id"],
+            [{"item_id": req2["items"][0]["item_id"], "decision": "approve"}],
+        )
+        self.assertEqual(decided2["items"][0]["approved_mode"], "original")
+        out2 = self.bob.fetch_grant(decided2["grants"][0]["grant_id"])
+        self.assertEqual(out2["mode"], "original")
+        self.assertIn("zhangwei@example.com", out2["content"])
 
     def test_must_decide_all_pending_items(self):
         created = self.bob.request_access(
@@ -366,13 +425,13 @@ class BatchApprovalTests(DemoTestCase):
 
 class ExpiryAndStalenessTests(DemoTestCase):
     def test_request_expiry(self):
-        bob_svc = self.make_service("bob", request_ttl_seconds=10)
+        bob_svc = self.make_service("bob", request_ttl_seconds=60)
         created = bob_svc.request_access(
             purpose="过期测试",
             items=[{"resource_id": "amber-q3-budget", "requested_mode": "summary"}],
         )
         request_id = created["requests"][0]["request_id"]
-        self.clock.advance(11)
+        self.clock.advance(61)
         pending = self.alice.list_approvals("PENDING")
         self.assertEqual(pending["count"], 0)
         checked = bob_svc.check_request(request_id)
@@ -384,8 +443,8 @@ class ExpiryAndStalenessTests(DemoTestCase):
             )
 
     def test_grant_expiry(self):
-        bob_svc = self.make_service("bob", grant_ttl_seconds=10)
-        alice_svc = self.make_service("alice", grant_ttl_seconds=10)
+        bob_svc = self.make_service("bob", grant_ttl_seconds=60)
+        alice_svc = self.make_service("alice", grant_ttl_seconds=60)
         created = bob_svc.request_access(
             purpose="授权过期测试",
             items=[{"resource_id": "amber-q3-budget", "requested_mode": "summary"}],
@@ -395,7 +454,7 @@ class ExpiryAndStalenessTests(DemoTestCase):
             req["request_id"], [{"item_id": req["items"][0]["item_id"], "decision": "approve"}]
         )
         grant_id = decided["grants"][0]["grant_id"]
-        self.clock.advance(11)
+        self.clock.advance(61)
         with self.assertRaises(GrantInvalidError):
             bob_svc.fetch_grant(grant_id)
         self.assertEqual(self.store.get_grant(grant_id)["status"], "EXPIRED")

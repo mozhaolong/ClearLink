@@ -127,9 +127,9 @@ class LabLoaderTestCase(unittest.TestCase):
             )
             grant_id = decided["grants"][0]["grant_id"]
             released = bob.fetch_grant(grant_id)
-            # 审批通过后按原文发放（不再脱敏）
-            self.assertEqual(released["mode"], "original")
-            self.assertIn("zhangwei@example.com", released["content"])
+            # 机主显式选择 redacted 时按脱敏全文发放
+            self.assertEqual(released["mode"], "redacted")
+            self.assertNotIn("zhangwei@example.com", released["content"])
             self.assertEqual(released["uses_left"], -1)
 
             red_req = bob.request_access(

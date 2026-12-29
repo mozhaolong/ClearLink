@@ -39,6 +39,9 @@ class AccessPolicyTestCase(unittest.TestCase):
         self.alice = ClearLinkService(self.store, "alice")
         self.bob = ClearLinkService(self.store, "bob")
         self.carol = ClearLinkService(self.store, "carol")
+        # 红色区强密级校验：新增一名 RED 密级协作者，用于验证 RED 成功路径
+        self.store.upsert_user("dave", "Dave（红色区协作方）", role="member", clearance="RED")
+        self.dave = ClearLinkService(self.store, "dave")
         self.store.upsert_resource(
             "red-secret-doc",
             title="绝密测试文档（内部）",
@@ -117,16 +120,21 @@ class AccessPolicyTestCase(unittest.TestCase):
 
     def test_red_manual_mode_batch_approval_and_release(self) -> None:
         self.alice.set_access_policy(red_mode="manual")
-        catalog = {i["resource_id"]: i for i in self.bob.search_catalog()["items"]}
+        # AMBER 用户（bob）不得在目录看到或申请 RED 资源
+        bob_catalog = {i["resource_id"]: i for i in self.bob.search_catalog()["items"]}
+        self.assertNotIn("red-secret-doc", bob_catalog)
+        self.assertNotIn("red-ma-target", bob_catalog)
+        # RED 密级协作者（dave）可正常看到机主人工审批条目
+        catalog = {i["resource_id"]: i for i in self.dave.search_catalog()["items"]}
         red_item = catalog["red-secret-doc"]
         self.assertEqual(red_item["zone"], "RED")
         self.assertEqual(red_item["access"], "approval_required")
         self.assertEqual(red_item["policy_mode"], "manual")
         self.assertIn("人工审批", red_item["zone_label"])
         with self.assertRaises(ApprovalRequiredError):
-            self.bob.read_resource("red-secret-doc")
+            self.dave.read_resource("red-secret-doc")
 
-        created = self.bob.request_access(
+        created = self.dave.request_access(
             purpose="联合研究",
             items=[
                 {"resource_id": "amber-q3-budget", "requested_mode": "summary", "reason": "预算"},
@@ -151,31 +159,35 @@ class AccessPolicyTestCase(unittest.TestCase):
         self.assertEqual(decided["status"], "APPROVED")
         grants = {g["resource_id"]: g for g in decided["grants"]}
         self.assertEqual(set(grants), {"amber-q3-budget", "red-secret-doc", "red-ma-target"})
-        # 审批通过后统一按原文（original）发放，且不限次数
+        # 审批按机主显式选择的形态发放，且默认不限次数
+        self.assertEqual(grants["amber-q3-budget"]["mode"], "summary")
+        self.assertEqual(grants["red-secret-doc"]["mode"], "redacted")
+        self.assertEqual(grants["red-ma-target"]["mode"], "original")
         for g in grants.values():
-            self.assertEqual(g["mode"], "original")
             self.assertEqual(g["uses_left"], -1)
+            self.assertTrue(g["unlimited"])
 
-        red_original = self.bob.fetch_grant(grants["red-secret-doc"]["grant_id"])
-        self.assertEqual(red_original["zone"], "RED")
-        self.assertEqual(red_original["mode"], "original")
-        self.assertIn("secret@example.com", red_original["content"])
-        self.assertIn("99 万元", red_original["content"])
-        self.assertEqual(red_original["manifest"]["zone"], "RED")
-        self.assertEqual(red_original["uses_left"], -1)
+        red_redacted = self.dave.fetch_grant(grants["red-secret-doc"]["grant_id"])
+        self.assertEqual(red_redacted["zone"], "RED")
+        self.assertEqual(red_redacted["mode"], "redacted")
+        self.assertNotIn("secret@example.com", red_redacted["content"])
+        self.assertIn("[REDACTED:EMAIL]", red_redacted["content"])
+        self.assertIn("99 万元", red_redacted["content"])
+        self.assertEqual(red_redacted["manifest"]["zone"], "RED")
+        self.assertEqual(red_redacted["uses_left"], -1)
         # 不限次数：再次兑换仍成功
         self.assertEqual(
-            self.bob.fetch_grant(grants["red-secret-doc"]["grant_id"])["content"],
-            red_original["content"],
+            self.dave.fetch_grant(grants["red-secret-doc"]["grant_id"])["content"],
+            red_redacted["content"],
         )
 
-        red_original2 = self.bob.fetch_grant(grants["red-ma-target"]["grant_id"])
+        red_original2 = self.dave.fetch_grant(grants["red-ma-target"]["grant_id"])
         self.assertEqual(red_original2["mode"], "original")
         self.assertIn("并购意向书", red_original2["content"])
 
     def test_red_manual_grant_revoked_when_switched_to_company(self) -> None:
         self.alice.set_access_policy(red_mode="manual")
-        created = self.bob.request_access(
+        created = self.dave.request_access(
             purpose="联合研究",
             items=[{"resource_id": "red-secret-doc", "requested_mode": "summary"}],
         )
@@ -187,13 +199,13 @@ class AccessPolicyTestCase(unittest.TestCase):
         grant_id = decided["grants"][0]["grant_id"]
         self.alice.set_access_policy(red_mode="company")
         with self.assertRaises(CompanyApprovalRequiredError):
-            self.bob.fetch_grant(grant_id)
+            self.dave.fetch_grant(grant_id)
         self.assertEqual(self.store.get_grant(grant_id)["status"], "REVOKED")
         self.assertIn("grant_revoked_red_zone", self._actions())
 
     def test_red_manual_pending_item_stale_when_switched_to_passthrough(self) -> None:
         self.alice.set_access_policy(red_mode="manual")
-        created = self.bob.request_access(
+        created = self.dave.request_access(
             purpose="联合研究",
             items=[{"resource_id": "red-secret-doc", "requested_mode": "summary"}],
         )
@@ -213,21 +225,27 @@ class AccessPolicyTestCase(unittest.TestCase):
 
     def test_red_passthrough_direct_read_and_switch_back(self) -> None:
         self.alice.set_access_policy(red_mode="passthrough")
-        catalog = {i["resource_id"]: i for i in self.bob.search_catalog()["items"]}
+        catalog = {i["resource_id"]: i for i in self.dave.search_catalog()["items"]}
         self.assertEqual(catalog["red-secret-doc"]["access"], "passthrough")
         self.assertIn("通行模式", catalog["red-secret-doc"]["zone_label"])
         self.assertIn("resource_id", catalog["red-secret-doc"])
-        # 黄色区不受红色区通行模式影响
+        # 黄色区不受红色区通行模式影响；AMBER 用户 bob 看不到 RED 条目
         self.assertEqual(catalog["amber-q3-budget"]["access"], "approval_required")
+        bob_catalog = {i["resource_id"]: i for i in self.bob.search_catalog()["items"]}
+        self.assertNotIn("red-secret-doc", bob_catalog)
+        with self.assertRaises(InsufficientClearanceError):
+            self.bob.read_resource("red-secret-doc")
+        with self.assertRaises(InsufficientClearanceError):
+            self.bob.get_wiki("red-secret-doc")
 
-        out = self.bob.read_resource("red-secret-doc")
+        out = self.dave.read_resource("red-secret-doc")
         self.assertEqual(out["zone"], "RED")
         self.assertEqual(out["access"], "passthrough")
         self.assertIn("secret@example.com", out["content"])
         self.assertTrue(out["manifest"]["passthrough"])
-        wiki = self.bob.get_wiki("red-secret-doc")
+        wiki = self.dave.get_wiki("red-secret-doc")
         self.assertEqual(wiki["access"], "passthrough")
-        requested = self.bob.request_access(
+        requested = self.dave.request_access(
             purpose="联合研究",
             items=[{"resource_id": "red-secret-doc", "requested_mode": "summary"}],
         )
@@ -235,16 +253,16 @@ class AccessPolicyTestCase(unittest.TestCase):
         self.assertEqual(requested["non_approval_items"][0]["status"], "PASSTHROUGH")
 
         self.alice.set_access_policy(red_mode="company")
-        catalog2 = {i["resource_id"]: i for i in self.bob.search_catalog()["items"]}
+        catalog2 = {i["resource_id"]: i for i in self.dave.search_catalog()["items"]}
         self.assertNotIn("red-secret-doc", catalog2)
         with self.assertRaises(CompanyApprovalRequiredError):
-            self.bob.read_resource("red-secret-doc")
-        blocked = self.bob.request_access(
+            self.dave.read_resource("red-secret-doc")
+        blocked = self.dave.request_access(
             purpose="联合研究",
             items=[{"resource_id": "red-secret-doc", "requested_mode": "summary"}],
         )
         self.assertEqual(blocked["non_approval_items"][0]["status"], "BLOCKED_RED")
-        wiki_blocked = self.bob.get_wiki("red-secret-doc")
+        wiki_blocked = self.dave.get_wiki("red-secret-doc")
         self.assertEqual(wiki_blocked["access"], "company_approval_required")
 
     def test_low_clearance_blocked_in_amber_passthrough(self) -> None:
@@ -286,59 +304,93 @@ class AccessPolicyTestCase(unittest.TestCase):
 
     def test_low_clearance_blocked_in_red_manual_mode(self) -> None:
         self.alice.set_access_policy(red_mode="manual")
-        catalog = {i["resource_id"]: i for i in self.carol.search_catalog()["items"]}
-        self.assertEqual(catalog["red-secret-doc"]["access"], "approval_required")
-        with self.assertRaises(InsufficientClearanceError):
-            self.carol.read_resource("red-secret-doc")
-        requested = self.carol.request_access(
-            purpose="低权限申请红色区人工审批资源",
-            items=[{"resource_id": "red-secret-doc", "requested_mode": "original"}],
-        )
-        self.assertEqual(requested["requests"], [])
-        self.assertEqual(requested["non_approval_items"][0]["status"], "BLOCKED_CLEARANCE")
+        # GREEN（carol）与 AMBER（bob）均不得触及 RED 资源
+        for svc in (self.carol, self.bob):
+            with self.subTest(user=svc.user_id):
+                catalog = {i["resource_id"]: i for i in svc.search_catalog()["items"]}
+                self.assertNotIn("red-secret-doc", catalog)
+                with self.assertRaises(InsufficientClearanceError):
+                    svc.read_resource("red-secret-doc")
+                with self.assertRaises(InsufficientClearanceError):
+                    svc.get_wiki("red-secret-doc")
+                requested = svc.request_access(
+                    purpose="低权限申请红色区人工审批资源",
+                    items=[{"resource_id": "red-secret-doc", "requested_mode": "original"}],
+                )
+                self.assertEqual(requested["requests"], [])
+                self.assertEqual(requested["non_approval_items"][0]["status"], "BLOCKED_CLEARANCE")
         self.assertEqual(self.store.list_requests(), [])
-        self.assertEqual(self.carol.get_wiki("red-secret-doc")["access"], "approval_required")
 
-        # bob（clearance=AMBER）仍可提交红色区人工审批申请并获得授权
-        bob_created = self.bob.request_access(
+        # dave（clearance=RED）可提交红色区人工审批申请并获得授权
+        dave_created = self.dave.request_access(
             purpose="联合研究",
             items=[{"resource_id": "red-secret-doc", "requested_mode": "original"}],
         )
-        self.assertEqual(len(bob_created["requests"]), 1)
-        batch = bob_created["requests"][0]
+        self.assertEqual(len(dave_created["requests"]), 1)
+        batch = dave_created["requests"][0]
         decided = self.alice.decide_batch(
             batch["request_id"],
             [{"item_id": batch["items"][0]["item_id"], "decision": "approve", "approved_mode": "original"}],
         )
         self.assertEqual(decided["status"], "APPROVED")
-        self.assertIn("secret@example.com", self.bob.fetch_grant(decided["grants"][0]["grant_id"])["content"])
+        self.assertIn("secret@example.com", self.dave.fetch_grant(decided["grants"][0]["grant_id"])["content"])
 
     def test_low_clearance_blocked_in_red_passthrough(self) -> None:
         self.alice.set_access_policy(red_mode="passthrough")
-        catalog = {i["resource_id"]: i for i in self.carol.search_catalog()["items"]}
-        self.assertEqual(catalog["red-secret-doc"]["access"], "approval_required")
-        with self.assertRaises(InsufficientClearanceError):
-            self.carol.read_resource("red-secret-doc")
-        requested = self.carol.request_access(
-            purpose="低权限申请红色区通行资源",
-            items=[{"resource_id": "red-secret-doc", "requested_mode": "original"}],
-        )
-        self.assertEqual(requested["requests"], [])
-        self.assertEqual(requested["non_approval_items"][0]["status"], "BLOCKED_CLEARANCE")
+        # GREEN（carol）与 AMBER（bob）均不得因通行模式绕过 RED 密级门槛
+        for svc in (self.carol, self.bob):
+            with self.subTest(user=svc.user_id):
+                catalog = {i["resource_id"]: i for i in svc.search_catalog()["items"]}
+                self.assertNotIn("red-secret-doc", catalog)
+                with self.assertRaises(InsufficientClearanceError):
+                    svc.read_resource("red-secret-doc")
+                with self.assertRaises(InsufficientClearanceError):
+                    svc.get_wiki("red-secret-doc")
+                requested = svc.request_access(
+                    purpose="低权限申请红色区通行资源",
+                    items=[{"resource_id": "red-secret-doc", "requested_mode": "original"}],
+                )
+                self.assertEqual(requested["requests"], [])
+                self.assertEqual(requested["non_approval_items"][0]["status"], "BLOCKED_CLEARANCE")
         self.assertEqual(self.store.list_requests(), [])
-        self.assertEqual(self.carol.get_wiki("red-secret-doc")["access"], "approval_required")
 
-        # bob（clearance=AMBER）在红色区通行模式下仍可直读
-        bob_catalog = {i["resource_id"]: i for i in self.bob.search_catalog()["items"]}
-        self.assertEqual(bob_catalog["red-secret-doc"]["access"], "passthrough")
-        self.assertEqual(self.bob.read_resource("red-secret-doc")["access"], "passthrough")
-        self.assertEqual(self.bob.get_wiki("red-secret-doc")["access"], "passthrough")
-        bob_requested = self.bob.request_access(
+        # dave（clearance=RED）在红色区通行模式下可直读
+        dave_catalog = {i["resource_id"]: i for i in self.dave.search_catalog()["items"]}
+        self.assertEqual(dave_catalog["red-secret-doc"]["access"], "passthrough")
+        self.assertEqual(self.dave.read_resource("red-secret-doc")["access"], "passthrough")
+        self.assertEqual(self.dave.get_wiki("red-secret-doc")["access"], "passthrough")
+        dave_requested = self.dave.request_access(
             purpose="联合研究",
             items=[{"resource_id": "red-secret-doc", "requested_mode": "summary"}],
         )
-        self.assertEqual(bob_requested["requests"], [])
-        self.assertEqual(bob_requested["non_approval_items"][0]["status"], "PASSTHROUGH")
+        self.assertEqual(dave_requested["requests"], [])
+        self.assertEqual(dave_requested["non_approval_items"][0]["status"], "PASSTHROUGH")
+
+    def test_low_clearance_red_probe_never_echoes_sensitive_title_in_manual_mode(self) -> None:
+        self.alice.set_access_policy(red_mode="manual")
+        forbidden_title = "绝密测试文档"
+        for svc in (self.bob, self.carol):
+            with self.subTest(user=svc.user_id):
+                with self.assertRaises(InsufficientClearanceError) as ctx:
+                    svc.read_resource("red-secret-doc")
+                self.assertNotIn(forbidden_title, str(ctx.exception))
+                with self.assertRaises(InsufficientClearanceError) as wiki_ctx:
+                    svc.get_wiki("red-secret-doc")
+                self.assertNotIn(forbidden_title, str(wiki_ctx.exception))
+                self.assertNotIn(forbidden_title, str(wiki_ctx.exception.details))
+                blocked = svc.request_access(
+                    purpose="低权限红色区标题探测",
+                    items=[{"resource_id": "red-secret-doc", "requested_mode": "summary"}],
+                )
+                self.assertEqual(blocked["requests"], [])
+                self.assertNotIn(forbidden_title, str(blocked))
+                self.assertNotIn(forbidden_title, str(blocked.get("non_approval_items")))
+
+        # RED 密级非机主走 read_resource 阻断错误也不得回显标题
+        with self.assertRaises(ApprovalRequiredError) as ctx:
+            self.dave.read_resource("red-secret-doc")
+        self.assertNotIn(forbidden_title, str(ctx.exception))
+        self.assertNotIn(forbidden_title, str(ctx.exception.details))
 
     def test_grant_fetch_blocked_after_recipient_clearance_downgraded(self) -> None:
         created = self.bob.request_access(
@@ -395,7 +447,7 @@ class AccessPolicyTestCase(unittest.TestCase):
     def test_red_manual_does_not_affect_unrelated_user_policy(self) -> None:
         self.alice.set_access_policy(red_mode="manual")
         # Bob 仍然是默认策略（company）：Bob 自己不能直接读取 Alice 红色区，也不能审批
-        created = self.bob.request_access(
+        created = self.dave.request_access(
             purpose="联合研究",
             items=[{"resource_id": "red-secret-doc", "requested_mode": "summary"}],
         )
@@ -406,6 +458,28 @@ class AccessPolicyTestCase(unittest.TestCase):
             )
         self.assertEqual(self.bob.get_my_access_policy()["red_mode"], "company")
         self.assertEqual(self.store.get_access_policy("bob"), None)
+
+    def test_red_grant_fetch_blocked_after_recipient_clearance_downgraded(self) -> None:
+        self.alice.set_access_policy(red_mode="manual")
+        created = self.dave.request_access(
+            purpose="红色区降级回归",
+            items=[{"resource_id": "red-secret-doc", "requested_mode": "original"}],
+        )
+        batch = created["requests"][0]
+        decided = self.alice.decide_batch(
+            batch["request_id"],
+            [{"item_id": batch["items"][0]["item_id"], "decision": "approve"}],
+        )
+        grant_id = decided["grants"][0]["grant_id"]
+        self.assertEqual(self.dave.fetch_grant(grant_id)["zone"], "RED")
+        for low_clearance in ("AMBER", "GREEN"):
+            with self.subTest(clearance=low_clearance):
+                self.store.upsert_user(
+                    "dave", "Dave（被降级）", role="member", org="demo-team", clearance=low_clearance
+                )
+                with self.assertRaises(InsufficientClearanceError):
+                    self.dave.fetch_grant(grant_id)
+        self.assertEqual(self.store.get_grant(grant_id)["status"], "ACTIVE")
 
 
 if __name__ == "__main__":

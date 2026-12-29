@@ -8,6 +8,84 @@
 
 暂无。
 
+## [1.1.0] - 2026-12-29
+
+v1.1「60 秒首胜 · 极速落地版」：本版本整合 **Phase 4.9 安全与并发加固**、**Phase 5 v1.1 极速落地功能**、**Phase 5.1 双机公网 E2E 实测修复** 与 **Phase 5.2 一键托管隧道部署**；核心、CLI、网关、审批台、门户、MCP 代理与测试继续保持零第三方依赖（Python 3.10+ 标准库 + SQLite）。
+
+### Added
+
+#### Phase 5.2 一键托管隧道部署与 AI Agent 部署手册
+
+- **`clearlink up` 托管公网隧道**：新增 `--tunnel {none,auto,cloudflare}`（默认 `none` 保持向后兼容；`auto` 检测不到 `cloudflared` 时清晰提示并安全降级仅本机）、`--tunnel-timeout`（等待隧道 URL 的超时秒数，默认 30，合法范围 3~180）、`--state-file PATH`（原子写出 UTF-8 无 BOM 的**公开运行状态 JSON**：`status`、`owner`、`home`、`project_root`、`gateway_port`、`ui_port`、`local_gateway_url`、`public_url`、`portal_url`、`tunnel_mode`、`tunnel_active`、`pid`、`started_at`，绝不包含 `ui_token`、`access_token`、`?token=` 或任何私钥/凭据）、`--trust-proxy-cidrs`、`--trust-proxy-header`；`cloudflare` 模式自动默认 `trusted_proxies=127.0.0.1/32` 与 `trusted_proxy_header=cf-connecting-ip`。
+- **安全子进程托管**：`cloudflared` 自动在 `PATH`、项目/仓库/当前目录 `./bin/cloudflared(.exe)` 中定位；无 `shell=True` 启动 `tunnel --url http://127.0.0.1:<gateway_port> --no-autoupdate`，解析并二次校验 `https://<随机名>.trycloudflare.com` 后立刻注入 `serve-ui` 的 `public_url` 并更新状态面板/状态文件；拿到 URL 后继续由后台线程消费输出防管道阻塞；退出/超时/失败在 `finally` 中可靠回收隧道子进程与本地服务。
+- **新增 [`docs/agent-deploy.md`](docs/agent-deploy.md)**：机主端/合作方端 3 行提示词（适配 Claude Code / OpenCode / WorkBuddy / Cursor）、3 种部署方案速选表（Cloudflare 临时隧道、Tailscale Funnel / Cloudflare Named Tunnel 固定域名、Linux systemd + Caddy/Nginx 反向代理）、AI Agent 确定性部署协议（机主 5 步 / 合作方 4 步 / 零安装 `/portal` 浏览器路径）与故障自愈速查表。
+- **README / CHANGELOG / [`docs/remote-collaboration.md`](docs/remote-collaboration.md) 升级至 v1.1.0**：首屏新增「🤖 让你的 AI Agent 一键自动部署」快捷卡片，更新 `clearlink up --tunnel cloudflare` 一键启动、方案与排错说明。
+
+#### Phase 5 / Phase 4.9 极速 CLI 与运维能力
+
+- **`clearlink init`**：写入项目级 `.clearlink/runtime.json`（`home`、`owner`、`gateway_port`、`ui_port`、可选 `public_url`）；缺省 `--home` 基于项目目录 `var/lab`，显式相对路径按当前工作目录解析为绝对路径，避免双重嵌套；支持 `--demo` 同步写入演示数据；未显式 `--home` 统一按 `CLEARLINK_HOME > .clearlink/runtime.json > var` 解析。
+- **`clearlink scan`**：零依赖项目三色体检，终端输出脱敏统计 + 可分享 HTML 报告 `--report PATH`；`--write` / `--overwrite` 生成 `.clearlink/zones.yaml` 与 AMBER Wiki 草稿；`--json` 与 `--json-out PATH`（UTF-8 无 BOM 原子写入，拒绝目标及任意祖先符号链接/重解析点，规避 Windows PowerShell 5.1 重定向生成 UTF-16LE）。
+- **`clearlink quickstart`**：60 秒单人双角色演练，同进程启动机主审批台与访客网关门户，生成 `quickstart.html` / `quickstart.json` 与预填一次性邀请码的 `/portal?invite=...` 链接；支持 `--home`、`--port-ui`、`--port-gateway`、`--no-open`、`--once`。
+- **`clearlink up`**：单命令线程启动远程网关 + 机主审批台，读取 `.clearlink/runtime.json`，探测网络/隧道并输出机主与访客分区状态面板；支持 `--project`、`--owner`、`--home`、`--gateway-port`、`--ui-port`、`--public-url`、`--open`、`--once` 以及 Phase 5.2 隧道参数。
+- **`clearlink connect <opencode|workbuddy|claude|cursor>`**：自动备份并幂等合并 MCP 配置，支持 `--profile`（远程）与 `--local-user`（本地）二选一、`--project`、`--target`、`--home`、`--dry-run`、`--prompt`（打印可复制给合作方 Agent 的任务模板）；`action=unchanged` 时零改动、不重写、不生成多余 `.bak`；`--help` 列明四客户端默认路径与模式。
+- **`clearlink doctor`**：全链路只读健康诊断（Python 版本、runtime 配置、数据库与审计链、端口、隧道工具含本地 `bin/cloudflared(.exe)`、远程 Profile 完整性、MCP 配置），支持 `--project`、`--home`、`--db`、`--profile`、`--json`；存在 `error` 项返回非 0。
+- **`clearlink stats`**：只读聚合本地数据库统计（用户角色、三区资源、审批状态、授权状态、审计链有效性、通行模式开启情况），支持 `--json`，不含标题敏感值或正文。
+- **`clearlink backup --out DIR`**：SQLite Online Backup API 生成一致性快照，校验快照与库外 HMAC 锚点一致（最多重试 3 次），复制锚点并生成 `backup-manifest.json`；默认不复制审计密钥，`--include-audit-key` 显式开启（0600 + 强安全警告）；拒绝输出目录与源库目录相同。
+- **`scripts/run_mcp.py --help`**：统一输出本地模式与远程代理模式完整参数及 OpenCode / WorkBuddy / Claude Code 示例；远程解析器新增 `--timeout`（默认 30 秒）。
+
+#### 审批释放策略、通行模式与审批台体验
+
+- **分级释放、单次授权与版本锁定**：`decide_batch` 与审批台逐项支持 `approved_mode`（缺省 `original` 保持低摩擦默认；显式 `redacted` / `excerpt` / `summary` 按所选形态签发并降级释放）、`one_time`（`uses_left=1`，兑换一次后置 `USED`）、`pin_content_hash`（锁定审批时内容哈希，内容变更时置 `REVOKED` 并审计 `grant_revoked_content_changed`）。
+- **审批台 DLP 与防误触**：新增本机正文预览右侧抽屉（`textContent` 安全渲染、敏感位置标红、独立只读接口与元数据审计）、DLP 风险徽标、高敏信息条目**默认不预选批准**（强制机主显式选择）、提交前汇总确认 Modal；保留鼠标划过高亮审阅追踪与逐项备注。
+- **通行模式定时自动过期**：`set_access_policy` / Web 策略表单支持 `expires_in_seconds`（审批台 1 小时 / 4 小时 / 24 小时 / 手动关闭；API/CLI 校验范围 60 秒~7 天），持久化 `access_policies.expires_at`，到期自动回退正常审批/公司审批；全站顶部展示通行模式警告横幅与实时倒计时，支持一键立即关闭。
+- **机主治理接口**：新增 `get_resource_dlp_summary`、`get_resource_preview_for_owner`、`update_resource_zone`（严格校验资源归属本人与 owner/admin 角色并写脱敏审计）；`search_catalog` / `list_approvals` / `list_grants` 支持 `limit`/`offset` 分页并返回 `total`/`returned`/`has_more`；`request_access` 的 `DENIED_PURPOSE` 附带 `allowed_purposes` 与 `hint`；MCP 错误响应补充 `retryable` 与 `hint`。
+
+#### 零依赖办公文档解析与门户/远程体验
+
+- **办公文档正文抽取与隐藏泄漏体检**：新增 `src/clearlink/doc_parser.py`，标准库解析纯文本（UTF-8-SIG/GB18030）、DOCX / XLSX / PPTX，检测隐藏/veryHidden 工作表、批注、修订（含 `moveFrom`/`moveTo` 与孤立 `delText`）、演讲者备注与作者元数据；限制 ZIP 解压总量与 XML 大小防 ZIP 炸弹，拒绝 DOCTYPE/ENTITY；XLSX 工作表映射 Fail-Closed（缺失/歧义关系一律归入隐藏文本）；PDF 可选 `pypdf` 降级为仅元数据。
+- **隐藏内容严格隔离**：可见正文与隐藏正文分别抽取；安全分类与 DLP 同时扫描两者，隐藏内容命中敏感信息照常升级风险；AMBER Wiki 草稿**只使用可见正文**，隐藏内容/批注/修订/备注绝不进入草稿或报告，可见正文为空但有隐藏内容时使用安全占位摘要并保留风险标记。
+- **`/portal` 访客门户升级**：
+  - 已有个人 Token 直接登录：登录页新增「已有访问令牌（Token）直接登录」卡片，提交到 `POST /portal/login`（CSRF、Origin 校验、独立鉴权失败限流、有效后 303 到 `/portal` 并下发 `HttpOnly; SameSite=Strict` Cookie，经 HTTPS/可信反代加 `Secure`）。
+  - 主动敲门状态页定时刷新、最多保留最近 3 条敲门记录可切换查看；新增「放弃当前等待」提交 `POST /portal/knock-cancel`（配套 `POST /pair/cancel`），服务端将 `PENDING` 原子置为 `CANCELLED` 并写脱敏审计 `join_request_cancelled`（旧库 `join_requests` CHECK 约束无损迁移支持 `CANCELLED`）。
+  - `POST /portal/redeem` 改为 PRG：只做只读预检（不提前消耗次数/不写审计/不缓存正文），303 跳转 `GET /portal/read/<grant_id>` 阅读页；阅读页与下载 `GET /portal/download/<grant_id>` 每次都实时 `fetch_grant` 校验吊销/过期/单次授权/锁定版本。
+  - 阅读页外层包裹 `<!--email_off-->...<!--/email_off-->` 防止 Cloudflare 邮箱混淆；Markdown 资源支持纯服务端安全渲染与 raw/pretty 切换；新增原生下载响应（`Content-Disposition` 附件头防注入/路径穿越、`nosniff`、纯中文标题回退语义化 ASCII 文件名）。
+- **`/remote` 公网地址与二维码**：`serve-ui --public-url` / `CLEARLINK_PUBLIC_URL` 或 `up --public-url` 注入后，`/remote` 自动预填公网地址并展示仅含公开 `<public_url>/portal` 的原生 SVG 二维码（`src/clearlink/qrcode_svg.py` 零第三方依赖生成）；`invite create --public-url/--url` 生成邀请链接。
+- **网关可观测与反代信任**：每请求输出单行结构化脱敏访问日志（JSON 字段 + key=value 摘要：`timestamp`、`event`、`request_id`、`client_ip`、`method`、去 query 且清洗凭据片段的 `path`、`status`、`duration_ms`），响应带 `X-Request-Id`；`serve-gateway` / `up` 新增 `--trust-proxy-cidrs` 与 `--trust-proxy-header`（仅允许 `auto` / `cf-connecting-ip` / `x-real-ip` / `x-forwarded-for`），按受信来源解析真实客户端 IP 用于限流与日志。
+
+### Changed
+
+- 项目版本统一升级为 **`1.1.0`**；MCP `serverInfo.version`、网关 `/healthz`、`User-Agent` 与 A2A Agent Card 统一引用 `clearlink.__version__`（不再硬编码 `1.0.0`）。
+- `clearlink` 顶层帮助按「快速上手 / 机主管理 / 合作方接入 / 兼容命令」分组展示全部子命令；`serve-ui`、`serve-gateway` 与 `up` 参数与文档同步。
+- 审批释放语义：默认批准原文（`original`）保持不变；显式传入合法 `approved_mode` 时按所选形态签发并降级释放；`one_time` / `pin_content_hash` 为逐项可选开关；`release.py` 四种形态全部接入服务层释放路径。
+- `connect` 幂等合并：目标配置与合并结果完全等价时 `action=unchanged`、`written=False`、`backup_path=None`，跳过 `.bak.<timestamp>` 备份与重写。
+- `knock --wait` 首轮及之后每 10 秒向 stderr 输出简洁进度心跳；超时退出码改为 `3`（保留临时待领取文件并提示 `knock-claim` 续跑），遇到 429 自动指数退避。
+- `doctor` 端口自动解析：显式参数 > `.clearlink/runtime.json` 的 `gateway_port`/`ui_port` > 默认 `8790`/`8787`；显式 `--home` 且数据库健康时对缺少 runtime 配置降级为提示。
+- 文档面向公开开源读者：`README.md` 升级为 v1.1，补充 `docs/agent-deploy.md` 与 v1.1.0 用法，移除内部过程文档引用；`docs/remote-collaboration.md` 同步一键启动、`--trust-proxy-cidrs`、`--public-url`、`/portal/login`、`/portal/knock-cancel` 与 Cloudflare 公网实测注意事项。
+
+### Fixed
+
+- **Phase 5.1 双机公网 E2E 实测修复**：
+  - 隐藏文档内容不再进入 Wiki 草稿（仅可见正文生成摘要；全隐藏/未映射工作表生成安全占位摘要）；
+  - 批量申请与审批结果保持入库提交顺序（`get_items_for_request` / `list_pending_items` 按 rowid 稳定排序）；
+  - 红色区无权/阻断响应不再回显敏感资源标题（统一泛化标题）；
+  - `init` 显式相对 `--home` 按当前工作目录解析为绝对路径，修复双重嵌套；
+  - `serve-gateway` 严格校验反代参数且显式空/非法值不回落环境变量；`serve-ui --public-url` 严格校验 URL 并禁止 userinfo/query/fragment/控制字符；远程 POST 303 重定向去除 `?token=`；
+  - `scan --json-out` 拒绝符号链接/重解析点并保证 stdout 与输出文件一致；
+  - `connect` 空闲场景不再产生多余 `.bak`；`doctor` 支持本地 `bin/cloudflared(.exe)` 探测与端口智能解析；`run_mcp.py --help` 补全远程参数。
+- 修复备份快照与审计锚点一致性重试、锚点/密钥私有原子写与清单校验；修复 `backup --out` 指向源库目录覆盖风险。
+- 修复门户经 HTTPS/可信反代下会话 Cookie 的 `Secure` 判定、会话失效统一 303 到 `/portal?notice=session_expired`、失效/受限 POST 与已过期/已取消敲门取消的优雅降级。
+- 修复下载附件纯中文标题退化为无意义 `txt.txt` 的问题，回退为 `clearlink-<safe_resource_id>.txt` 并保留 UTF-8 文件名。
+- 修复 `fetch_grant` 在事务内重新校验有效期/授权状态并即时落盘吊销与单次消费状态；门户 POST→GET 间隔内吊销授权可立即阻断读取/下载。
+
+### Security
+
+- **Phase 4.9 安全与并发加固**：SQLite 并发与锁超时、`grants`/`access_policies` 无损迁移、库外 HMAC 锚点单调保护与原子密钥修复、热点查询索引；网关并发信号量与请求体上限、按源 IP/Token 限流；CLI 输出剥离 ANSI CSI/OSC 与 C0/C1 控制字符、错误文本终端净化、JSON 输出递归净化；原子文件写入拒绝符号链接/Windows junction 与重解析点；`init-demo --reset` 清理锚点/锁/临时文件。
+- **反代与限流防绕过**：`--trust-proxy-cidrs` 严格 CIDR 校验；`X-Forwarded-For` 改为从右向左遍历并跳过受信代理，取第一个非受信地址，防伪造头绕过限流；仅信任 TCP 来源命中的受信代理，非受信对端完全不信任转发头。
+- **门户认证加固**：`/portal/login` 在调用 Token 校验前先预检限流，超限直接 429（不触发鉴权、不下发 Cookie）；PRG 阅读彻底移除内存正文缓存，每次实时重新鉴权；令牌不回显、不进入 URL/日志/重定向；`/portal/knock-cancel` 使用 `claim_secret` 常量时间校验并防枚举，仅允许 `PENDING → CANCELLED`。
+- **文档解析安全**：ZIP 解压总量与 XML 大小上限防 ZIP 炸弹；拒绝 `DOCTYPE`/`ENTITY` 防 XXE；强红路径不读取正文；隐藏内容与不安全映射 Fail-Closed 归入隐藏风险并隔离出 Wiki 草稿。
+- **审计与凭据卫生**：访问日志结构化脱敏（去 query、清洗 `cltok_`/`clpair_`/`clsec_` 片段、不含 Cookie/Authorization/正文）；Token/配对码/领取凭据仅存 SHA-256 哈希并用 `hmac.compare_digest` 比较；`--include-audit-key` 默认关闭并给出强警告。
+- 已知安全边界（DLP 概率性、非 DRM、本地受信假设、公共隧道信任、HMAC 锚点本地边界、企业 RED 占位、A2A 最小子集等）已在 [`README.md`](README.md) 与 [`SECURITY.md`](SECURITY.md) 中如实披露。
+
 ## [1.0.0] - 2026-12-26
 
 首个正式开源版本（v1.0）：从单机演示测试床升级为**密级感知的跨网络双人协作审批网关**。核心、CLI、远程网关、审批台、访客门户、MCP 代理与测试保持零第三方依赖（Python 3.10+ 标准库 + SQLite）。
@@ -66,7 +144,7 @@
 - **可选 A2A 能力**：A2A v1.0 风格数据治理扩展草案（`docs/protocol/02-a2a-data-governance-extension.md` + `python -m clearlink.a2a` 最小 HTTP 桥，支持 Agent Card、`message/send`、`tasks/get`）；双 Agent A2A 实时聊天最小子集（`scripts/a2a_chat_demo.py`，支持真实 OpenCode CLI 或 `--brain echo` 演示，JSON-RPC `message/stream` + SSE）。两者均明确标注未运行官方 A2A TCK、非完整 A2A 实现。
 - **CLI 统一入口**：`init-demo`、`demo`、`print-opencode-config`、`serve-ui`、`mcp`、`serve-gateway`、`invite create/list/revoke`、`token list/revoke`、`join`、`profiles`、`knock`、`knock-claim`、`knock-list`、`knock-approve`、`knock-deny`；`scripts/clearlink.py` 与 `scripts/run_mcp.py` 无需预先安装或设置 `PYTHONPATH`。
 - **项目文档与社区健康文件**：重写开源 `README.md`，新增 `CHANGELOG.md`、`SECURITY.md`、`CONTRIBUTING.md`；配套跨网络实战指南 `docs/remote-collaboration.md`、核心与跨网规格 `docs/protocol/01~04`、OpenCode 快速上手与示例配置。
-- **自动化测试**：25 个测试文件、377 项 `unittest` 用例（当前环境 1 项按条件跳过），覆盖核心审批/授权/DLP/审计、Web 审批台与门户、远程网关、客户端与 MCP 代理、双向建联、安全回归与 CLI 端到端；全部零第三方依赖。
+- **自动化测试**：25 个测试文件、372 项 `unittest` 用例（当前环境 1 项按条件跳过），覆盖核心审批/授权/DLP/审计、Web 审批台与门户、远程网关、客户端与 MCP 代理、双向建联、安全回归与 CLI 端到端；全部零第三方依赖。
 
 ### Changed
 
@@ -82,7 +160,6 @@
 - 远程 Profile 文件名与路径白名单校验，拒绝路径穿越、绝对路径与 Windows 保留设备名；原子写入并尽力设置 `0600` 权限；配置生成不内嵌明文 Token。
 - 审批台固定身份、访问令牌 + CSRF + 同源校验 + CSP nonce；`/portal` 零脚本严格 CSP + HttpOnly/SameSite Cookie + CSRF 校验；所有页面动态文本转义。
 - CLI 输出剥离 ANSI CSI/OSC 序列与 C0/C1 控制字符，防终端注入；错误信息与异常文本经 Token 脱敏与截断。
-- `decide_batch` 校验资源归属与分区绑定，防转移归属后的旧申请/旧授权继续生效；`publish_wiki` 仅资源机主可调用并强制 DLP 检查；低密级用户（`clearance < AMBER`）在 `passthrough`、`manual` 与 `fetch_grant` 路径上均强制拦截，避免通过策略切换或降级绕过密级控制。
-- 网关在提前拒绝 POST 请求（401 / 403 / 404 / 413 / 429）前排空有界未读请求体，避免 Windows 下触发客户端 TCP RST。
+- `decide_batch` 校验资源归属与分区绑定，防转移归属后的旧申请/旧授权继续生效；`publish_wiki` 仅资源机主可调用并强制 DLP 检查。
 - 审计哈希链 + 数据库外 HMAC 锚点可检测尾部截断、整表清空与锚点篡改；测试包含独立安全回归用例（`tests/test_security_regressions.py`、`tests/test_security_invariants.py`、`tests/test_remote_gateway.py`、`tests/test_join_requests.py` 等）。
 - 已知安全边界（DLP 概率性、非 DRM、本地受信假设、隧道信任、HMAC 锚点本地边界、企业 RED 占位、A2A 最小子集等）已在 [`README.md`](README.md) 与 [`SECURITY.md`](SECURITY.md) 中如实披露。

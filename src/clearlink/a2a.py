@@ -7,7 +7,7 @@
 - 不实现流式（SSE）、推送通知、任务列表/取消/订阅、gRPC/REST 绑定、Agent Card 签名、
   认证鉴权与多租户等完整协议能力；默认只监听 127.0.0.1，仅作本地演示。
 - 只调用 ``ClearLinkService`` 的公开方法；不修改核心状态机，不在响应或日志中写入原文敏感值。
-- 扩展规范草案见 ``docs/protocol/02-a2a-data-governance-extension.md``。
+- 扩展规范草案见 ``docs/specs/02-a2a-data-governance-extension.md``。
 """
 
 from __future__ import annotations
@@ -37,6 +37,12 @@ AGENT_CARD_PATH = "/.well-known/agent-card.json"
 JSONRPC_PATH = "/"
 A2A_PROTOCOL_VERSION = "1.0"
 MAX_REQUEST_BYTES = 1_048_576
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "[::1]"})
+_INSECURE_BIND_MESSAGE = (
+    "A2A 桥仅用于本地实验演示，未提供认证/TLS；"
+    "拒绝在非回环地址 {host!r} 上启动。"
+    "若确需在可信内网明文监听，请显式传入 --allow-insecure-http"
+)
 
 # A2A v1.0 TaskState 取值（本桥只用到其中一小部分）
 TASK_STATE_INPUT_REQUIRED = "TASK_STATE_INPUT_REQUIRED"
@@ -509,6 +515,14 @@ class ClearLinkA2AHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------- 工厂 / 启动 / CLI
 
 
+def _validate_bind_host(host: str, allow_insecure_http: bool = False) -> None:
+    """非回环监听必须显式 opt-in：A2A 桥无认证/TLS，仅用于本地实验演示。"""
+    normalized = str(host or "").strip().lower()
+    if normalized in LOOPBACK_HOSTS or allow_insecure_http:
+        return
+    raise ValidationError(_INSECURE_BIND_MESSAGE.format(host=host))
+
+
 def make_server(
     store: Store,
     user_id: str,
@@ -516,8 +530,10 @@ def make_server(
     port: int = 8080,
     *,
     base_url: Optional[str] = None,
+    allow_insecure_http: bool = False,
 ) -> ThreadingHTTPServer:
     """创建（但不启动）A2A 最小桥 HTTP 服务；port=0 时由系统分配端口。"""
+    _validate_bind_host(host, allow_insecure_http)
     return ClearLinkA2AServer(
         (host, int(port)),
         ClearLinkA2AHandler,
@@ -534,9 +550,17 @@ def run_server(
     port: int = 8080,
     *,
     base_url: Optional[str] = None,
+    allow_insecure_http: bool = False,
 ) -> None:
     """创建并阻塞运行 A2A 最小桥；KeyboardInterrupt 时安全关闭。"""
-    server = make_server(store, user_id, host=host, port=port, base_url=base_url)
+    server = make_server(
+        store,
+        user_id,
+        host=host,
+        port=port,
+        base_url=base_url,
+        allow_insecure_http=allow_insecure_http,
+    )
     try:
         server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
@@ -558,11 +582,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8080, help="监听端口（默认 8080；0 表示随机端口）")
     parser.add_argument("--db", default=None, help="SQLite 数据库路径（默认按 --home / CLEARLINK_HOME 解析）")
     parser.add_argument("--home", default=None, help="运行数据目录（默认项目 var/）")
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        default=False,
+        help="显式允许在非回环地址上明文监听（A2A 桥无认证/TLS，仅限本地实验演示或可信内网）",
+    )
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    try:
+        _validate_bind_host(args.host, args.allow_insecure_http)
+    except ValidationError as exc:
+        print(f"启动失败: {exc.message}", file=sys.stderr)
+        return 1
     db_path = config.get_db_path(home=args.home, db_path=args.db)
     try:
         store = Store(db_path)
@@ -571,7 +606,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     try:
         try:
-            server = make_server(store, args.user, host=args.host, port=args.port)
+            server = make_server(
+                store,
+                args.user,
+                host=args.host,
+                port=args.port,
+                allow_insecure_http=args.allow_insecure_http,
+            )
         except ClearLinkError as exc:
             print(f"启动失败: {exc.message}", file=sys.stderr)
             return 1

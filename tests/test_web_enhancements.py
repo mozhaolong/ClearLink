@@ -26,6 +26,7 @@ from pathlib import Path
 
 from clearlink.errors import ApprovalRequiredError
 from clearlink.models import parse_iso
+from clearlink.remote_auth import RemoteAuthStore
 from clearlink.seed import seed_demo
 from clearlink.service import ClearLinkService
 from clearlink.store import Store
@@ -135,7 +136,7 @@ class WebEnhancementsTestCase(unittest.TestCase):
             return exc.code, body, dict(exc.headers or {}), ""
 
     def _create_batch(self, *, purpose="Q3 项目联合风险评估", items=None):
-        service = ClearLinkService(self.store, "bob", request_ttl_seconds=10**7)
+        service = ClearLinkService(self.store, "bob", request_ttl_seconds=604800)
         if items is None:
             items = [
                 {
@@ -241,8 +242,8 @@ class WebEnhancementsTestCase(unittest.TestCase):
             "/decide", form=form, headers={"Origin": self.base_url}
         )
         self.assertEqual(status, 303, body)
-        self.assertTrue(location.startswith("/?token="))
-        self.assertTrue(location.endswith("#decided"))
+        self.assertEqual(location, "/#decided")
+        self.assertNotIn("token=", location)
         self.assertEqual(self.store.get_request(request_id)["status"], "APPROVED")
 
         item_row = self.store.get_item(item["item_id"])
@@ -277,33 +278,55 @@ class WebEnhancementsTestCase(unittest.TestCase):
         self.assertIn("VALIDATION_ERROR", body_bad)
         self.assertEqual(self.store.get_request(req2["request_id"])["status"], "PENDING")
 
-    # ------------------------------------------------------------ 3) 默认 approve + 浏览追踪 + CSP
+    # ------------------------------------------------------------ 3) 风险分档 + 显式已阅 + CSP
 
     def test_pending_items_default_approve_review_tracking_and_csp_nonce(self):
         req = self._create_batch()
         status, body, headers, _ = self._fetch("/")
         self.assertEqual(status, 200)
-        item_card = '<div class="item" data-reviewed="false" data-item-card="1">'
+        item_card = '<div class="item" data-reviewed="false" data-item-card="1"'
         self.assertEqual(body.count(item_card), len(req["items"]))
         self.assertEqual(body.count('data-item-card="1"'), len(req["items"]))
         self.assertEqual(body.count('<div class="item" data-reviewed="true"'), 0)
-        self.assertIn('class="review-pill" data-review-pill>未浏览</span>', body)
-        self.assertIn('<option value="approve" selected>批准（approve）</option>', body)
+        self.assertIn('class="review-pill" data-review-pill>未确认已阅</span>', body)
+        # 高敏项（预算文档）默认不预选 approve；非高敏项（供应商风险）保持默认批准
+        by_resource = {item["resource_id"]: item for item in req["items"]}
+        high_iid = by_resource["amber-q3-budget"]["item_id"]
+        normal_iid = by_resource["amber-vendor-risk"]["item_id"]
+        high_start = body.index(f'data-item-id="{high_iid}"')
+        normal_start = body.index(f'data-item-id="{normal_iid}"')
+        high_frag = body[high_start:normal_start] if high_start < normal_start else body[high_start:]
+        self.assertIn('<option value="" selected>— 请选择 —</option>', high_frag)
+        self.assertNotIn('<option value="approve" selected>', high_frag)
+        self.assertIn("命中高敏信息，请审阅后决定", high_frag)
+        self.assertIn('class="badge dlp-badge dlp-high"', high_frag)
+        normal_frag = body[normal_start:high_start] if normal_start < high_start else body[normal_start:]
+        self.assertIn('<option value="approve" selected>批准（approve）</option>', normal_frag)
+        # 非高敏项仍命中邮箱/手机号等普通敏感信息
+        self.assertIn("命中", body)
+        self.assertIn("处敏感信息", body)
+        # 显式「确认已阅」44px 复选框、已阅计数进度条与批量填充工具栏
         self.assertEqual(
-            body.count('<option value="approve" selected>批准（approve）</option>'),
-            len(req["items"]),
+            body.count('class="review-check"'), len(req["items"])
         )
+        self.assertEqual(
+            body.count('data-review-check>'), len(req["items"])
+        )
+        self.assertIn("确认已阅", body)
+        self.assertIn("min-height: 44px", body)
         self.assertIn("data-review-progress", body)
         self.assertIn('<strong data-reviewed-count>0</strong>', body)
-        self.assertIn("鼠标划过条目后变亮，未划过保持偏暗提醒查看", body)
-        self.assertIn("已浏览 ✓", body)
-
-        # 鼠标划过/focus 永久高亮脚本 + 无退回暗态赋值
-        self.assertIn('item.setAttribute("data-reviewed", "true")', body)
-        self.assertNotIn('setAttribute("data-reviewed", "false")', body)
-        self.assertIn('addEventListener("mouseenter", mark)', body)
-        self.assertIn('addEventListener("mousemove", mark)', body)
-        self.assertIn('addEventListener("focusin", mark)', body)
+        self.assertIn("data-review-bar", body)
+        self.assertIn('data-batch-fill="approve"', body)
+        self.assertIn('data-batch-fill="deny"', body)
+        self.assertIn('id="confirm-modal"', body)
+        self.assertIn('id="preview-drawer"', body)
+        self.assertIn("提交前汇总确认", body)
+        self.assertIn("未勾选已阅", body)
+        # 显式复选框脚本替换纯 hover，不再依赖 mouseenter 自动标记已阅
+        self.assertIn('addEventListener("change"', body)
+        self.assertNotIn('addEventListener("mouseenter"', body)
+        self.assertNotIn("innerHTML", body)
 
         # CSP 头含随机 nonce，页面脚本全部带同一 nonce 且无外部脚本
         csp = headers.get("Content-Security-Policy", "")
@@ -418,7 +441,7 @@ class WebEnhancementsTestCase(unittest.TestCase):
         self.assertTrue(g1["revoked_at"])
         self.assertEqual(self.store.get_grant(gid2)["status"], "ACTIVE")
 
-        status2, body2, _, _ = self._fetch(location, token=False)
+        status2, body2, _, _ = self._fetch(location.split("#", 1)[0])
         self.assertEqual(status2, 200)
         self.assertIn("已吊销", body2)
         self.assertIn("单条吊销测试", body2)
@@ -484,7 +507,7 @@ class WebEnhancementsTestCase(unittest.TestCase):
         self.assertEqual(self.store.get_grant(gid2)["status"], "REVOKED")
         self.assertEqual(self.store.get_grant(gid2)["revoke_reason"], "一键全部吊销")
         # 已吊销授权被跳过，不会重复计入吊销条数
-        status_follow, follow_body, _, _ = self._fetch(location, token=False)
+        status_follow, follow_body, _, _ = self._fetch(location.split("#", 1)[0])
         self.assertEqual(status_follow, 200)
         self.assertIn("已吊销", follow_body)
         self.assertIn('id="revoked"', follow_body)
@@ -559,7 +582,7 @@ class WebEnhancementsTestCase(unittest.TestCase):
             self.store.get_access_policy("alice")["amber_mode"], "approval"
         )
 
-        status2, page, _, _ = self._fetch(location, token=False)
+        status2, page, _, _ = self._fetch(location.split("#", 1)[0])
         self.assertEqual(status2, 200)
         self.assertIn('id="revoked"', page)
         self.assertIn("已吊销", page)
@@ -900,8 +923,7 @@ class WebEnhancementsTestCase(unittest.TestCase):
             headers={"Origin": self.base_url},
         )
         self.assertEqual(status, 303, body)
-        self.assertTrue(location.startswith("/?token="), location)
-        self.assertTrue(location.endswith("#notifications"), location)
+        self.assertEqual(location, "/#notifications")
         data3 = json.loads(self._fetch("/api/notifications")[1])
         self.assertEqual(data3["unread_count"], 0)
         self.assertEqual(data3["notifications"], [])
@@ -918,7 +940,7 @@ class WebEnhancementsTestCase(unittest.TestCase):
             headers={"Origin": "null"},
         )
         self.assertEqual(status, 303, body)
-        self.assertTrue(location.startswith("/?token="), location)
+        self.assertEqual(location, "/#notifications")
         data4 = json.loads(self._fetch("/api/notifications")[1])
         self.assertEqual(data4["unread_count"], 0)
         # 未读清零后首页横幅隐藏
@@ -927,6 +949,437 @@ class WebEnhancementsTestCase(unittest.TestCase):
         self.assertIsNotNone(runner)
         self.assertIn(" hidden", runner.group(0))
         self.assertIn('data-unread-count="0"', runner.group(0))
+
+
+    # ------------------------------------------------------------ 7) T5-5 远程协作增强
+
+    def test_remote_qr_copy_script_clearance_and_global_notifications(self):
+        auth = RemoteAuthStore(self.store)
+        created = auth.create_join_request(
+            "Dana（合作方）", "联合分析海洋遥感数据", requested_user_id="dana", org="ocean-lab"
+        )
+        rid = created["request_id"]
+
+        status, page, _, _ = self._fetch("/remote")
+        self.assertEqual(status, 200)
+        self.assertIn('name="clearance"', page)
+        self.assertIn("批准密级", page)
+        self.assertIn('value="GREEN"', page)
+        self.assertIn('value="AMBER" selected', page)
+        self.assertIn('value="RED"', page)
+
+        # 通知轮询脚本已提升到全站公共模板（不再只在首页挂载）
+        for path in ("/grants", "/history", "/catalog", "/audit", "/remote"):
+            st, body, _, _ = self._fetch(path)
+            self.assertEqual(st, 200, path)
+            self.assertIn('fetch("/api/notifications"', body, path)
+            self.assertIn("pending_join_count", body, path)
+            self.assertIn("连接已断开，请刷新", body, path)
+            self.assertIn("failCount >= 3", body, path)
+            self.assertIn('id="poll-status"', body, path)
+
+        # 建联审批选择 clearance=RED 并真正写入审批结果
+        status, body, _, _ = self._fetch(
+            "/remote/join/decide",
+            form={
+                "user": "alice",
+                "request_id": rid,
+                "user_id": "dana",
+                "role": "member",
+                "clearance": "RED",
+                "token_ttl_seconds": "604800",
+                "note": "高密协作",
+                "decision": "approve",
+            },
+            headers={"Origin": self.base_url},
+        )
+        self.assertEqual(status, 303, body[:400])
+        row = self.store.conn.execute(
+            "SELECT * FROM join_requests WHERE id=?", (rid,)
+        ).fetchone()
+        self.assertEqual(row["approved_clearance"], "RED")
+
+        # 非法 clearance 被拒绝且不影响申请状态
+        created_bad = auth.create_join_request(
+            "Eve", "非法密级校验", requested_user_id="eve"
+        )
+        status, body, _, _ = self._fetch(
+            "/remote/join/decide",
+            form={
+                "user": "alice",
+                "request_id": created_bad["request_id"],
+                "role": "member",
+                "clearance": "PURPLE",
+                "decision": "approve",
+            },
+            headers={"Origin": self.base_url},
+        )
+        self.assertEqual(status, 400, body[:400])
+        self.assertIn("VALIDATION_ERROR", body)
+
+        # 填写合法 public_url：直接内联原生 SVG 二维码 + 一键复制邀请话术
+        status, body, _, _ = self._fetch(
+            "/remote/invite",
+            form={
+                "user": "alice",
+                "target_user_id": "partner1",
+                "display_name": "合作方一号",
+                "role": "member",
+                "clearance": "AMBER",
+                "public_url": "https://alice.ts.net",
+            },
+            headers={"Origin": self.base_url},
+        )
+        self.assertEqual(status, 200, body[:400])
+        code_match = re.search(r'id="invite-code"[^>]*value="([^"]+)"', body)
+        self.assertIsNotNone(code_match)
+        code = code_match.group(1)
+        expected_portal = f"https://alice.ts.net/portal?invite={code}"
+        self.assertIn("<svg", body)
+        self.assertIn(expected_portal, body)
+        self.assertIn('id="invite-qr"', body)
+        self.assertIn("一键复制完整协作邀请话术", body)
+        self.assertIn('id="invite-script"', body)
+        self.assertIn('data-copy-target="invite-script"', body)
+        self.assertIn("手机扫码", body)
+        self.assertIn("我已复制保存", body)
+        self.assertIn("beforeunload", body)
+        self.assertIn('id="invite-acked"', body)
+
+        # 未填写 public_url：不展示不可执行的 <网关URL> 假占位命令，改为清晰黄色提示
+        status, body2, _, _ = self._fetch(
+            "/remote/invite",
+            form={
+                "user": "alice",
+                "target_user_id": "partner2",
+                "role": "member",
+                "public_url": "",
+            },
+            headers={"Origin": self.base_url},
+        )
+        self.assertEqual(status, 200, body2[:400])
+        self.assertIn("未填写对外网关地址", body2)
+        self.assertIn("warning-box", body2)
+        self.assertNotIn("<svg", body2)
+        self.assertNotIn("<网关URL>", body2)
+        self.assertNotIn("python scripts/clearlink.py join --url", body2)
+        self.assertIn("我已复制保存", body2)
+        self.assertIn("beforeunload", body2)
+
+        # T51-4：配置 public_url 的审批台在 /remote 预填并直出公开门户二维码；
+        # 邀请表单留空时回退到服务端 public_url，且响应页 no-store、不明文重复刷屏
+        portal_server = make_server(
+            "127.0.0.1",
+            0,
+            db_path=self.db_path,
+            default_user="alice",
+            access_token=self.token,
+            csrf_token=self.csrf,
+            public_url="https://demo.trycloudflare.com",
+        )
+        portal_base, portal_thread = self._serve(portal_server)
+        self.addCleanup(self._stop_server, portal_server, portal_thread)
+        status, portal_page, _, _ = self._fetch("/remote", base_url=portal_base)
+        self.assertEqual(status, 200)
+        self.assertIn('value="https://demo.trycloudflare.com"', portal_page)
+        self.assertIn('id="remote-portal-card"', portal_page)
+        self.assertIn('id="portal-qr"', portal_page)
+        self.assertIn("<svg", portal_page)
+        self.assertIn("https://demo.trycloudflare.com/portal", portal_page)
+        self.assertNotIn("?token=", portal_page)
+
+        status, portal_resp, resp_headers, _ = self._fetch(
+            "/remote/invite",
+            form={"target_user_id": "partner_cfg", "role": "member", "public_url": ""},
+            headers={"Origin": portal_base},
+            base_url=portal_base,
+        )
+        self.assertEqual(status, 200, portal_resp[:400])
+        self.assertIn("no-store", resp_headers.get("Cache-Control", ""))
+        self.assertIn("no-cache", resp_headers.get("Pragma", ""))
+        cfg_code = re.search(r'id="invite-code"[^>]*value="([^"]+)"', portal_resp)
+        self.assertIsNotNone(cfg_code)
+        code_value = cfg_code.group(1)
+        self.assertIn(f"https://demo.trycloudflare.com/portal?invite={code_value}", portal_resp)
+        self.assertIn('id="invite-qr"', portal_resp)
+        self.assertIn("<svg", portal_resp)
+        self.assertLess(portal_resp.count(code_value), 9)
+
+        # Token 表吊销按钮带二次确认，显示受影响用户与前缀
+        created2 = auth.create_join_request(
+            "Frank", "Token 吊销确认测试", requested_user_id="frank"
+        )
+        auth.decide_join_request(
+            "alice", created2["request_id"], "approve", role="member", token_ttl_seconds=2592000
+        )
+        claim = auth.check_and_claim_join_request(
+            created2["request_id"], created2["claim_secret"], label="Frank 笔记本"
+        )
+        prefix = claim["token_prefix"]
+        status, page2, _, _ = self._fetch("/remote")
+        self.assertEqual(status, 200)
+        self.assertIn("确认立即吊销该远程访问凭证", page2)
+        self.assertIn("受影响用户", page2)
+        self.assertIn("Frank", page2)
+        self.assertIn(prefix, page2)
+        self.assertIn("data-confirm-message", page2)
+
+    # ------------------------------------------------------------ 8) T5-5 数据目录治理
+
+    def test_catalog_zone_wiki_governance_filters_and_member_forbidden(self):
+        status, page, _, _ = self._fetch("/catalog")
+        self.assertEqual(status, 200)
+        for zone in ("ALL", "GREEN", "AMBER", "RED"):
+            self.assertIn(f'href="/catalog?zone={zone}"', page)
+        self.assertIn('name="zone"', page)
+        self.assertIn('action="/catalog/zone"', page)
+        self.assertIn('action="/catalog/wiki"', page)
+        for field_name in (
+            "abstract",
+            "topics",
+            "entities",
+            "highlights",
+            "suggested_questions",
+        ):
+            self.assertIn(f'name="{field_name}"', page)
+        self.assertIn('data-catalog-zone-form="1"', page)
+        self.assertIn('data-high-risk="1"', page)
+        self.assertIn("高敏警示", page)
+        self.assertIn("二次确认", page)
+        self.assertIn("高危确认", page)
+
+        # 分区筛选与关键词搜索
+        status, body, _, _ = self._fetch("/catalog?zone=GREEN")
+        self.assertEqual(status, 200)
+        self.assertIn("green-team-handbook", body)
+        self.assertNotIn("amber-q3-budget", body)
+        query = urllib.parse.quote("预算")
+        status, body, _, _ = self._fetch(f"/catalog?zone=AMBER&q={query}")
+        self.assertEqual(status, 200)
+        self.assertIn("amber-q3-budget", body)
+        self.assertNotIn("green-team-handbook", body)
+        ClearLinkService(self.store, "alice").set_access_policy(red_mode="manual")
+        status, body, _, _ = self._fetch("/catalog?zone=RED")
+        self.assertEqual(status, 200)
+        self.assertIn("red-ma-target", body)
+        self.assertNotIn("green-team-handbook", body)
+
+        # CSRF / 同源 / 固定身份 / 非机主越权保护
+        zone_form = {
+            "user": "alice",
+            "resource_id": "amber-vendor-risk",
+            "zone": "RED",
+            "reason": "分类调整",
+        }
+        status, body, _, _ = self._fetch(
+            "/catalog/zone", form=zone_form, add_csrf=False, headers={"Origin": self.base_url}
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("CSRF 校验失败", body)
+        status, body, _, _ = self._fetch(
+            "/catalog/zone", form=zone_form, headers={"Origin": "https://evil.example"}
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("Origin 校验失败", body)
+        bad_identity = dict(zone_form)
+        bad_identity["user"] = "bob"
+        status, body, _, _ = self._fetch(
+            "/catalog/zone", form=bad_identity, headers={"Origin": self.base_url}
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("PERMISSION_DENIED", body)
+        bob_server, bob_base = self._extra_server("bob")
+        status, body, _, _ = self._fetch(
+            "/catalog/zone",
+            form={"user": "bob", "resource_id": "amber-vendor-risk", "zone": "RED"},
+            headers={"Origin": bob_base},
+            base_url=bob_base,
+            access_token=bob_server.access_token,
+            csrf=bob_server.csrf_token,
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("PERMISSION_DENIED", body)
+        self.assertEqual(self.store.get_resource("amber-vendor-risk")["zone"], "AMBER")
+
+        # 机主合法修改分区
+        status, body, _, location = self._fetch(
+            "/catalog/zone", form=zone_form, headers={"Origin": self.base_url}
+        )
+        self.assertEqual(status, 303, body[:400])
+        self.assertTrue(location.startswith("/catalog?"), location)
+        self.assertIn("zone=RED", location)
+        self.assertIn("zone_updated=1", location)
+        self.assertNotIn("token=", location)
+        self.assertEqual(self.store.get_resource("amber-vendor-risk")["zone"], "RED")
+
+        # 机主编辑并发布 Wiki -> 新版本号生效
+        wiki_form = {
+            "user": "alice",
+            "resource_id": "amber-q3-budget",
+            "abstract": "这是更新后的预算摘要，仅包含公开科目与采购计划，不含任何联系方式。",
+            "topics": "预算\n采购",
+            "entities": "财务组\n项目组",
+            "highlights": "预算科目已脱敏\n供应商底线已移除",
+            "suggested_questions": "有哪些预算科目？\n采购如何分配？",
+        }
+        status, body, _, location = self._fetch(
+            "/catalog/wiki", form=wiki_form, headers={"Origin": self.base_url}
+        )
+        self.assertEqual(status, 303, body[:400])
+        self.assertIn("wiki_version=2", location)
+        self.assertNotIn("token=", location)
+        resource = self.store.get_resource("amber-q3-budget")
+        self.assertEqual(resource["wiki_version"], 2)
+        self.assertIn("更新后的预算摘要", resource["wiki"]["abstract"])
+        self.assertEqual(resource["wiki"]["topics"], ["预算", "采购"])
+        status, page2, _, _ = self._fetch(location.split("#", 1)[0])
+        self.assertEqual(status, 200)
+        self.assertIn("Wiki 摘要已发布，新版本 v2", page2)
+
+        # 发布含敏感信息的 Wiki -> DLP 校验报错 400，版本号不增加
+        bad_wiki = dict(wiki_form)
+        bad_wiki["abstract"] = "更新摘要包含支付网关密钥 sk-demo-1234567890abcdef，不应发布成功。"
+        status, body_bad, _, _ = self._fetch(
+            "/catalog/wiki", form=bad_wiki, headers={"Origin": self.base_url}
+        )
+        self.assertEqual(status, 400, body_bad[:400])
+        self.assertIn("VALIDATION_ERROR", body_bad)
+        self.assertIn("敏感", body_bad)
+        self.assertEqual(self.store.get_resource("amber-q3-budget")["wiki_version"], 2)
+
+        # 非机主发布 Wiki 也拒绝
+        status, body_m, _, _ = self._fetch(
+            "/catalog/wiki",
+            form={
+                "user": "bob",
+                "resource_id": "amber-q3-budget",
+                "abstract": "越权发布 Wiki 摘要内容，应当被拒绝。",
+            },
+            headers={"Origin": bob_base},
+            base_url=bob_base,
+            access_token=bob_server.access_token,
+            csrf=bob_server.csrf_token,
+        )
+        self.assertEqual(status, 403, body_m[:400])
+        self.assertIn("PERMISSION_DENIED", body_m)
+
+        # 高敏资源移动到 GREEN：服务端正常完成分区调整并写入审计
+        status, body, _, location = self._fetch(
+            "/catalog/zone",
+            form={
+                "user": "alice",
+                "resource_id": "amber-q3-budget",
+                "zone": "GREEN",
+                "reason": "高敏确认测试",
+            },
+            headers={"Origin": self.base_url},
+        )
+        self.assertEqual(status, 303, body[:400])
+        self.assertEqual(self.store.get_resource("amber-q3-budget")["zone"], "GREEN")
+
+    # ------------------------------------------------------------ 9) T5-5 授权筛选、审计导出与分页
+
+    def test_grants_select_all_search_empty_selected_and_audit_export_and_pagination(self):
+        req = self._create_batch()
+        gids = self._approve_batch(req)
+        self.assertEqual(len(gids), 2)
+
+        status, page, _, _ = self._fetch("/grants")
+        self.assertEqual(status, 200)
+        self.assertIn('id="grants-select-all"', page)
+        self.assertIn("全选", page)
+        self.assertIn('name="q"', page)
+        self.assertIn("按被授权人 / 资源标题搜索授权", page)
+        self.assertIn("data-confirm-message", page)
+        self.assertIn("确认吊销", page)
+        self.assertIn("确认一键吊销全部有效授权", page)
+
+        query = urllib.parse.quote("预算")
+        status, body, _, _ = self._fetch(f"/grants?q={query}")
+        self.assertEqual(status, 200)
+        self.assertIn("amber-q3-budget", body)
+        self.assertNotIn("amber-vendor-risk", body)
+        missing = urllib.parse.quote("不存在的资源关键词")
+        status, body, _, _ = self._fetch(f"/grants?q={missing}")
+        self.assertEqual(status, 200)
+        self.assertIn("没有授权记录", body)
+
+        # 空选提交「吊销所选」-> 清晰 400，不再闪现“已吊销 0 项授权”假成功
+        status, body, _, _ = self._fetch(
+            "/grants/revoke",
+            form={"user": "alice", "action": "selected"},
+            headers={"Origin": self.base_url},
+        )
+        self.assertEqual(status, 400, body[:400])
+        self.assertIn("VALIDATION_ERROR", body)
+        self.assertIn("未勾选", body)
+        self.assertNotIn("已吊销 0 项", body)
+        for gid in gids:
+            self.assertEqual(self.store.get_grant(gid)["status"], "ACTIVE")
+
+        # /audit/export：机主令牌鉴权 + JSON 附件 + 哈希链校验结果 + nosniff + 无原文/密钥
+        status, body, headers, _ = self._fetch("/audit/export")
+        self.assertEqual(status, 200)
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+        self.assertIn("clearlink-audit-export.json", headers.get("Content-Disposition", ""))
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        exported = json.loads(body)
+        self.assertTrue(exported["chain_valid"])
+        self.assertTrue(exported["chain"]["valid"])
+        self.assertIsInstance(exported["events"], list)
+        self.assertTrue(exported["events"])
+        self.assertNotIn("sk-demo-1234567890abcdef", body)
+        self.assertNotIn("11010519491231002X", body)
+        status, _, _, _ = self._fetch("/audit/export", token=False)
+        self.assertEqual(status, 401)
+        bob_server, bob_base = self._extra_server("bob")
+        status, body_m, _, _ = self._fetch(
+            "/audit/export", base_url=bob_base, access_token=bob_server.access_token
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("PERMISSION_DENIED", body_m)
+
+        # /audit 取消 80 条硬上限：追加 85 条事件后可按 100 条分页筛选看到全部
+        for index in range(85):
+            self.store.append_audit(
+                "alice", "bulk_test", "test", f"item-{index:02d}", {"index": index}
+            )
+        status, body, _, _ = self._fetch("/audit?action=bulk_test&per_page=100")
+        self.assertEqual(status, 200)
+        self.assertIn(">85<", body)
+        self.assertIn("item-00", body)
+        self.assertIn("item-84", body)
+        status, body2, _, _ = self._fetch("/audit?action=bulk_test&per_page=10&page=2")
+        self.assertEqual(status, 200)
+        self.assertIn("第 2 / 9 页", body2)
+        self.assertIn("上一页", body2)
+        self.assertIn("下一页", body2)
+
+        # /history 关键词筛选与分页：再建一条已拒绝批次，使每页 1 条时出现下一页
+        req_extra = self._create_batch(
+            purpose="第二条历史分页批次",
+            items=[
+                {
+                    "resource_id": "amber-hiring-plan",
+                    "requested_mode": "summary",
+                    "reason": "分页测试",
+                }
+            ],
+        )
+        self._approve_batch(
+            req_extra,
+            decisions=[{"item_id": req_extra["items"][0]["item_id"], "decision": "deny", "note": "分页拒绝"}],
+        )
+        status, body, _, _ = self._fetch(f"/history?q={urllib.parse.quote('预算')}")
+        self.assertEqual(status, 200)
+        self.assertIn(req["request_id"], body)
+        status, body, _, _ = self._fetch("/history?q=no_such_keyword_xyz")
+        self.assertEqual(status, 200)
+        self.assertIn("没有已处理的审批批次", body)
+        status, body, _, _ = self._fetch("/history?per_page=1&page=1")
+        self.assertEqual(status, 200)
+        self.assertIn("第 1 /", body)
+        self.assertIn("下一页", body)
 
 
 if __name__ == "__main__":

@@ -254,12 +254,112 @@ class PolicyUITestCase(unittest.TestCase):
         self.assertIn("#decided", res.location)
         req = ClearLinkService(self.store, "alice").check_request(request_id)
         self.assertEqual(req["status"], "APPROVED")
-        # 批准后统一按原文（original）发放
-        self.assertEqual(req["items"][0]["approved_mode"], "original")
+        # 表单显式选择 summary 时按摘要形态发放
+        self.assertEqual(req["items"][0]["approved_mode"], "summary")
+
+    def test_policy_expiry_reason_and_global_countdown_banner(self) -> None:
+        home = self._get("alice", "/")
+        self.assertEqual(home.status, 200)
+        self.assertIn('name="expires_in_seconds"', home.body)
+        self.assertIn('<option value="3600"', home.body)
+        self.assertIn('<option value="14400"', home.body)
+        self.assertIn('<option value="86400"', home.body)
+        self.assertIn('<option value="0"', home.body)
+        self.assertIn("1 小时", home.body)
+        self.assertIn("4 小时", home.body)
+        self.assertIn("24 小时", home.body)
+        self.assertIn("手动关闭", home.body)
+        self.assertIn('name="reason"', home.body)
+        self.assertIn("开启原因", home.body)
+        self.assertIn("黄色区（AMBER）策略", home.body)
+        self.assertIn("红色区（RED）策略", home.body)
+        self.assertIn("policy-option-danger", home.body)
+        self.assertIn("高危", home.body)
+
+        alice = self.servers["alice"]
+        res = self._post(
+            "alice",
+            "/policy",
+            {
+                "user": "alice",
+                "amber_mode": "passthrough",
+                "red_mode": "company",
+                "expires_in_seconds": "3600",
+                "reason": "紧急联合核验，1小时后自动关闭",
+            },
+            headers={"Origin": alice["base"]},
+        )
+        self.assertEqual(res.status, 303, res.body[:400])
+        self.assertIn("#policy", res.location)
+        self.assertNotIn("token=", res.location)
+        policy = self.store.get_access_policy("alice")
+        self.assertEqual(policy["amber_mode"], "passthrough")
+        self.assertIsNotNone(policy["expires_at"])
+        events = [
+            e for e in self.store.list_audit(500) if e["action"] == "access_policy_updated"
+        ]
+        self.assertTrue(events)
+        self.assertEqual(events[-1]["detail"].get("reason"), "紧急联合核验，1小时后自动关闭")
+        self.assertEqual(events[-1]["detail"].get("expires_at"), policy["expires_at"])
+
+        # 全站顶栏下方均展示倒计时警示横幅与一键立即恢复审批按钮
+        for path in ("/", "/grants", "/catalog", "/audit", "/history", "/remote"):
+            page = self._get("alice", path)
+            self.assertEqual(page.status, 200, path)
+            self.assertIn('id="passthrough-warning"', page.body, path)
+            self.assertIn("自动关闭倒计时剩余", page.body, path)
+            self.assertIn(
+                f'data-countdown-to="{policy["expires_at"]}"', page.body, path
+            )
+            self.assertIn("剩余", page.body, path)
+            self.assertIn("立即恢复审批", page.body, path)
+            self.assertIn("立即关闭通行模式（恢复审批）", page.body, path)
+            self.assertIn('action="/policy"', page.body, path)
+            self.assertIn('name="amber_mode" value="approval"', page.body, path)
+
+        # 非法自动关闭时长 -> 400 校验错误，策略不被改写
+        bad = self._post(
+            "alice",
+            "/policy",
+            {
+                "user": "alice",
+                "amber_mode": "passthrough",
+                "red_mode": "company",
+                "expires_in_seconds": "10",
+            },
+            headers={"Origin": alice["base"]},
+        )
+        self.assertEqual(bad.status, 400, bad.body[:400])
+        self.assertIn("expires_in_seconds", bad.body)
+        self.assertEqual(self.store.get_access_policy("alice")["amber_mode"], "passthrough")
+
+        # 一键恢复审批：POST /policy 后横幅消失且 Location 不回拼 token
+        restored = self._post(
+            "alice",
+            "/policy",
+            {"user": "alice", "amber_mode": "approval", "red_mode": "company"},
+            headers={"Origin": alice["base"]},
+        )
+        self.assertEqual(restored.status, 303, restored.body[:400])
+        self.assertEqual(restored.location, "/#policy")
+        self.assertEqual(self.store.get_access_policy("alice")["amber_mode"], "approval")
+        self.assertIsNone(self.store.get_access_policy("alice")["expires_at"])
+        home2 = self._get("alice", "/")
+        self.assertNotIn('id="passthrough-warning"', home2.body)
 
     def test_catalog_reflects_policy_modes(self) -> None:
         alice_service = ClearLinkService(self.store, "alice")
         alice_service.set_access_policy(amber_mode="passthrough", red_mode="manual")
+        # AMBER 密级用户（bob）在目录中不应看到红色区条目
+        catalog_amber = self._get("bob", "/catalog")
+        self.assertEqual(catalog_amber.status, 200)
+        self.assertIn("机主已开启通行模式", catalog_amber.body)
+        self.assertNotIn("并购意向书（绝密）", catalog_amber.body)
+        self.assertNotIn("红色区（机主人工审批模式）", catalog_amber.body)
+        # RED 密级用户才能查看红色区人工审批条目
+        self.store.upsert_user(
+            "bob", "Bob（请求方学生）", role="owner", org="demo-team", clearance="RED"
+        )
         catalog = self._get("bob", "/catalog")
         self.assertEqual(catalog.status, 200)
         self.assertIn("机主已开启通行模式", catalog.body)

@@ -339,6 +339,9 @@ class GrantLifecycleTests(DemoTestCase):
         self.assertEqual(bob_received["count"], 3)
         self.assertEqual(self.bob.list_grants(scope="issued")["count"], 0)
         for entry in bob_received["grants"]:
+            self.assertIn("id", entry)
+            self.assertIn("grant_id", entry)
+            self.assertEqual(entry["grant_id"], entry["id"])
             self.assertIn("resource_title", entry)
             self.assertEqual(entry["zone"], "AMBER")
             self.assertTrue(entry["unlimited"])
@@ -392,6 +395,8 @@ class GrantLifecycleTests(DemoTestCase):
 
     def test_red_manual_grant_revoked_when_resource_downgraded_to_amber(self):
         self.alice.set_access_policy(red_mode="manual")
+        self.store.upsert_user("dave", "Dave（RED 协作者）", role="member", clearance="RED")
+        dave = self.make_service("dave")
         self.store.upsert_resource(
             "red-zone-binding-test",
             title="红色区分区绑定测试",
@@ -401,7 +406,7 @@ class GrantLifecycleTests(DemoTestCase):
             media_type="text/plain",
             category="restricted",
         )
-        req = self._request(resources=("red-zone-binding-test",))
+        req = self._request(service=dave, resources=("red-zone-binding-test",))
         decided = self.alice.decide_batch(req["request_id"], self._approve_decisions(req))
         grant_id = decided["grants"][0]["grant_id"]
         self.assertEqual(self.store.get_grant(grant_id)["zone"], "RED")
@@ -417,7 +422,7 @@ class GrantLifecycleTests(DemoTestCase):
             category=res["category"],
         )
         with self.assertRaises(StaleResourceError):
-            self.bob.fetch_grant(grant_id)
+            dave.fetch_grant(grant_id)
 
         stored = self.store.get_grant(grant_id)
         self.assertEqual(stored["status"], "REVOKED")
@@ -615,7 +620,9 @@ class GrantLifecycleTests(DemoTestCase):
 
     def test_red_passthrough_revoke_blocks_read_and_all_revoke_disables_to_company(self):
         self.alice.set_access_policy(red_mode="manual")
-        created = self.bob.request_access(
+        self.store.upsert_user("dave", "Dave（RED 协作者）", role="member", clearance="RED")
+        dave = self.make_service("dave")
+        created = dave.request_access(
             purpose="红色区通行模式吊销测试",
             items=[{"resource_id": "red-ma-target", "requested_mode": "original"}],
         )
@@ -625,7 +632,7 @@ class GrantLifecycleTests(DemoTestCase):
 
         self.alice.set_access_policy(red_mode="passthrough")
         self.assertEqual(self.store.get_grant(grant_id)["status"], "ACTIVE")
-        self.assertEqual(self.bob.read_resource("red-ma-target")["access"], "passthrough")
+        self.assertEqual(dave.read_resource("red-ma-target")["access"], "passthrough")
 
         revoked = self.alice.revoke_grant(grant_id, reason="红色区单条吊销")
         self.assertFalse(revoked["policy_synced"])
@@ -633,19 +640,19 @@ class GrantLifecycleTests(DemoTestCase):
         self.assertEqual(self.alice.get_my_access_policy()["red_mode"], "passthrough")
 
         with self.assertRaises(ApprovalRequiredError) as ctx:
-            self.bob.read_resource("red-ma-target")
+            dave.read_resource("red-ma-target")
         self.assertTrue(ctx.exception.details.get("revoked_blocks_passthrough"))
         self.assertEqual(ctx.exception.details.get("zone"), "RED")
 
-        catalog = {i["resource_id"]: i for i in self.bob.search_catalog()["items"]}
+        catalog = {i["resource_id"]: i for i in dave.search_catalog()["items"]}
         self.assertEqual(catalog["red-ma-target"]["access"], "approval_required")
         self.assertIs(catalog["red-ma-target"].get("revoked_blocks_passthrough"), True)
-        wiki = self.bob.get_wiki("red-ma-target")
+        wiki = dave.get_wiki("red-ma-target")
         self.assertEqual(wiki["access"], "approval_required")
         self.assertIs(wiki.get("revoked_blocks_passthrough"), True)
 
         # RED 在 passthrough 下被吊销拦截时也进入机主人工审批队列，允许机主显式重审
-        created2 = self.bob.request_access(
+        created2 = dave.request_access(
             purpose="红色区重新审批测试",
             items=[{"resource_id": "red-ma-target", "requested_mode": "summary"}],
         )
@@ -678,8 +685,8 @@ class GrantLifecycleTests(DemoTestCase):
             )
         )
         with self.assertRaises(CompanyApprovalRequiredError):
-            self.bob.read_resource("red-ma-target")
-        catalog_company = {i["resource_id"]: i for i in self.bob.search_catalog()["items"]}
+            dave.read_resource("red-ma-target")
+        catalog_company = {i["resource_id"]: i for i in dave.search_catalog()["items"]}
         self.assertNotIn("red-ma-target", catalog_company)
 
     def test_mcp_revoke_grant_passthrough_sync_fields(self):
@@ -1025,6 +1032,7 @@ class LegacyDatabaseMigrationTests(unittest.TestCase):
                 }
                 for name in (
                     "zone",
+                    "pin_content_hash",
                     "revoked_at",
                     "revoked_by",
                     "revoke_reason",
@@ -1036,6 +1044,7 @@ class LegacyDatabaseMigrationTests(unittest.TestCase):
                 self.assertIsNotNone(legacy)
                 self.assertEqual(legacy["status"], "ACTIVE")
                 self.assertEqual(legacy["zone"], "")
+                self.assertEqual(legacy["pin_content_hash"], 0)
                 self.assertEqual(legacy["revoke_reason"], "")
                 self.assertEqual(legacy["redeem_count"], 0)
                 self.assertIsNone(legacy["revoked_at"])

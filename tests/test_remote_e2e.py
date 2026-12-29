@@ -24,11 +24,12 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from clearlink import cli
+from clearlink import __version__, cli
 from clearlink.gateway import make_gateway_server
 from clearlink.remote_auth import RemoteAuthStore
 from clearlink.seed import seed_demo
@@ -37,6 +38,13 @@ from clearlink.store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN_MCP = ROOT / "scripts" / "run_mcp.py"
+
+
+def _utc_iso_offset(hours: float = 0.0) -> str:
+    """基于当前 UTC 时间生成相对偏移的 ISO 时间字符串，避免硬编码日期过期。"""
+    return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(
+        timespec="seconds"
+    )
 
 EXPECTED_TOOL_NAMES = {
     "clearlink_whoami",
@@ -140,9 +148,9 @@ class _MockKnockState:
             "requester_name": "Dana（合作方）",
             "org": "ocean-lab",
             "purpose": "联合分析海洋遥感数据",
-            "created_at": "2026-12-26T00:00:00+00:00",
-            "expires_at": "2026-12-27T00:00:00+00:00",
-            "decided_at": "2026-12-26T00:10:00+00:00" if self.status != "PENDING" else None,
+            "created_at": _utc_iso_offset(-1),
+            "expires_at": _utc_iso_offset(24),
+            "decided_at": _utc_iso_offset(0) if self.status != "PENDING" else None,
             "decision_note": "同意建立协作" if self.status in ("APPROVED", "CLAIMED") else "",
             "approved_user_id": "dana",
         }
@@ -229,8 +237,8 @@ class _MockKnockHandler(BaseHTTPRequestHandler):
                     "org": body.get("org", "remote-collab"),
                     "purpose": body.get("purpose", ""),
                     "status": "PENDING",
-                    "created_at": "2026-12-26T00:00:00+00:00",
-                    "expires_at": "2026-12-27T00:00:00+00:00",
+                    "created_at": _utc_iso_offset(-1),
+                    "expires_at": _utc_iso_offset(24),
                 },
             )
             return
@@ -298,7 +306,7 @@ class _MockKnockHandler(BaseHTTPRequestHandler):
                             "gateway": {
                                 "mcp_path": "/mcp",
                                 "whoami_path": "/api/whoami",
-                                "version": "1.0.0",
+                                "version": __version__,
                             },
                         }
                     else:
@@ -451,7 +459,9 @@ class RemoteTwoProcessEndToEndTestCase(unittest.TestCase):
             store.close()
 
         # 需求：port=0 随机空闲端口，在独立后台线程运行真实网关
-        self.server = make_gateway_server("127.0.0.1", 0, db_path=self.alice_db)
+        self.server = make_gateway_server(
+            "127.0.0.1", 0, db_path=self.alice_db, access_log=False
+        )
         self.port = int(self.server.server_address[1])
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(
@@ -607,7 +617,7 @@ class RemoteTwoProcessEndToEndTestCase(unittest.TestCase):
             },
         )
         self.assertEqual(init_response["result"]["serverInfo"]["name"], "clearlink")
-        self.assertEqual(init_response["result"]["serverInfo"]["version"], "1.0.0")
+        self.assertEqual(init_response["result"]["serverInfo"]["version"], __version__)
         mcp_client.notify("notifications/initialized")
 
         tools_response = mcp_client.request("tools/list", {})
@@ -1474,10 +1484,10 @@ class KnockCliTestCase(unittest.TestCase):
                         "label\x1b[31m",
                         "a" * 64,
                         "PENDING",
-                        "2026-12-26T00:00:00+00:00\x1b[31m",
-                        "2026-12-27T00:00:00+00:00",
+                        _utc_iso_offset(-1) + "\x1b[31m",
+                        _utc_iso_offset(24),
                         "alice\x1b[5m",
-                        "2026-12-26T00:01:00+00:00",
+                        _utc_iso_offset(-0.5),
                         evil_note,
                         "dana\x1b[31m",
                         "member",
@@ -1580,9 +1590,13 @@ class KnockCliTestCase(unittest.TestCase):
 
     def test_documented_knock_commands_parse(self) -> None:
         parser = cli._build_parser()
+        # 兼容开源发布仓（docs/protocol/）与开发工作区（docs/specs/）路径
+        spec_doc = ROOT / "docs" / "protocol" / "04-remote-collaboration.md"
+        if not spec_doc.exists():
+            spec_doc = ROOT / "docs" / "specs" / "04-remote-collaboration.md"
         docs = [
             ROOT / "docs" / "remote-collaboration.md",
-            ROOT / "docs" / "protocol" / "04-remote-collaboration.md",
+            spec_doc,
         ]
         commands: List[tuple[str, str]] = []
         for doc in docs:

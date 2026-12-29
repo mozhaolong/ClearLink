@@ -4,6 +4,7 @@ import _bootstrap  # noqa: F401
 
 import os
 import unittest
+from unittest import mock
 
 from clearlink import dlp
 
@@ -270,6 +271,65 @@ class DlpCompatAndFalsePositiveTests(unittest.TestCase):
         self.assertEqual(dlp.detect(""), [])
         self.assertEqual(dlp.detect(None), [])
         self.assertEqual(dlp.redact(""), ("", []))
+
+    def test_presidio_engine_singleton_cache_and_status(self):
+        class FakeEngine:
+            def analyze(self, text, language):
+                return []
+
+        old_engine = os.environ.get("CLEARLINK_DLP_ENGINE")
+        old_lang = os.environ.get("CLEARLINK_PRESIDIO_LANG")
+        try:
+            with mock.patch.object(dlp, "_create_presidio_engine") as create_mock:
+                create_mock.return_value = FakeEngine()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "CLEARLINK_DLP_ENGINE": "presidio",
+                        "CLEARLINK_PRESIDIO_LANG": "en",
+                    },
+                    clear=False,
+                ):
+                    dlp._PRESIDIO_CACHE.clear()
+                    dlp.detect("普通文本一")
+                    dlp.detect("普通文本二")
+                    self.assertEqual(create_mock.call_count, 1)
+                    status = dlp.get_dlp_engine_status()
+                    self.assertEqual(status["active_engine"], "presidio")
+                    self.assertEqual(status["language"], "en")
+                    self.assertTrue(status["presidio_loaded"])
+                    self.assertFalse(status["degraded"])
+
+                create_mock.return_value = None
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "CLEARLINK_DLP_ENGINE": "presidio",
+                        "CLEARLINK_PRESIDIO_LANG": "zh",
+                    },
+                    clear=False,
+                ):
+                    degraded = dlp.get_dlp_engine_status()
+                    self.assertEqual(degraded["active_engine"], "builtin")
+                    self.assertTrue(degraded["degraded"])
+                    self.assertEqual(degraded["language"], "zh")
+
+            with mock.patch.dict(
+                os.environ, {"CLEARLINK_DLP_ENGINE": ""}, clear=False
+            ):
+                builtin_status = dlp.get_dlp_engine_status()
+                self.assertEqual(builtin_status["active_engine"], "builtin")
+                self.assertFalse(builtin_status["degraded"])
+        finally:
+            dlp._PRESIDIO_CACHE.clear()
+            if old_engine is None:
+                os.environ.pop("CLEARLINK_DLP_ENGINE", None)
+            else:
+                os.environ["CLEARLINK_DLP_ENGINE"] = old_engine
+            if old_lang is None:
+                os.environ.pop("CLEARLINK_PRESIDIO_LANG", None)
+            else:
+                os.environ["CLEARLINK_PRESIDIO_LANG"] = old_lang
 
     def test_finding_repr_and_to_dict_never_leak_raw_value(self):
         secret = "sk-demo-1234567890abcdef"

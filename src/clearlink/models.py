@@ -143,6 +143,10 @@ RED_MODE_LABELS = {
     RED_MODE_PASSTHROUGH: "通行模式（免审批，直接可读原文）",
 }
 
+# 通行模式自动过期时长范围（60 秒 ~ 7 天）
+MIN_PASSTHROUGH_EXPIRES_SECONDS = 60
+MAX_PASSTHROUGH_EXPIRES_SECONDS = 86400 * 7
+
 POLICY_VERSION = "clearlink-policy-v1"
 
 # ---------------------------------------------------------------- 时间与 ID
@@ -251,6 +255,29 @@ def normalize_grant_ttl_seconds(value: Any, field: str = "grant_ttl_seconds") ->
             f"{field} 必须在 {MIN_GRANT_TTL_SECONDS}~{MAX_GRANT_TTL_SECONDS} 秒之间（60 秒 ~ 90 天）"
         )
     return ttl
+
+
+def normalize_passthrough_expires_seconds(
+    value: Any, field: str = "expires_in_seconds"
+) -> int:
+    """校验通行模式自动过期时长（秒）：支持整数或数字字符串，范围 60 秒 ~ 7 天。"""
+    if isinstance(value, bool):
+        raise ValidationError(f"{field} 必须是正整数（秒）")
+    if isinstance(value, int):
+        seconds = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            seconds = int(value.strip(), 10)
+        except ValueError as exc:
+            raise ValidationError(f"{field} 必须是正整数（秒）") from exc
+    else:
+        raise ValidationError(f"{field} 必须是正整数（秒）")
+    if seconds < MIN_PASSTHROUGH_EXPIRES_SECONDS or seconds > MAX_PASSTHROUGH_EXPIRES_SECONDS:
+        raise ValidationError(
+            f"{field} 必须在 {MIN_PASSTHROUGH_EXPIRES_SECONDS}~"
+            f"{MAX_PASSTHROUGH_EXPIRES_SECONDS} 秒之间（60 秒 ~ 7 天）"
+        )
+    return seconds
 
 
 def clean_str(

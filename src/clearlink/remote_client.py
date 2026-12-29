@@ -1,6 +1,6 @@
 """ClearLink 跨网络协作：远程网关 HTTP/HTTPS 客户端与 MCP stdio↔HTTPS 透明代理桥。
 
-设计约束（与 docs/protocol/04-remote-collaboration.md 对齐）：
+设计约束（与 docs/specs/04-remote-collaboration.md 对齐）：
 - 仅使用 Python 3.10+ 标准库，零第三方依赖；
 - 远程网关默认要求 HTTPS（本机回环地址除外）；可信局域网临时测试必须显式传入 allow_insecure_http；
 - 严禁自动跟随 3xx 重定向，避免 Authorization 头或配对凭据泄露到跨源地址；
@@ -33,7 +33,7 @@ from urllib.request import (
     build_opener,
 )
 
-from . import config
+from . import __version__, config
 from .errors import (
     AuthenticationError,
     ClearLinkError,
@@ -81,7 +81,7 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 PROFILE_DIR_NAME = "remote-profiles"
 PROFILE_NAME_MAX_LENGTH = 64
-USER_AGENT = "clearlink-remote-client/1.0.0"
+USER_AGENT = f"clearlink-remote-client/{__version__}"
 
 # JSON-RPC 代理错误码（服务端错误段 -32000..-32099）
 PROXY_ERR_AUTH = -32001

@@ -15,7 +15,8 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from clearlink.mcp_server import DEFAULT_PROTOCOL_VERSION, run_stdio
+from clearlink import __version__ as PACKAGE_VERSION
+from clearlink.mcp_server import DEFAULT_PROTOCOL_VERSION, SERVER_VERSION, run_stdio
 from clearlink.seed import seed_demo
 from clearlink.service import ClearLinkService
 from clearlink.store import Store
@@ -237,7 +238,7 @@ class McpStdioTests(unittest.TestCase):
         result = response["result"]
         self.assertEqual(result["protocolVersion"], protocol_version)
         self.assertIs(result["capabilities"]["tools"]["listChanged"], False)
-        self.assertEqual(result["serverInfo"], {"name": "clearlink", "version": "1.0.0"})
+        self.assertEqual(result["serverInfo"], {"name": "clearlink", "version": PACKAGE_VERSION})
         client.notify("notifications/initialized")
         return result
 
@@ -492,6 +493,9 @@ class McpStdioTests(unittest.TestCase):
             alice, "clearlink_list_grants", {"status": "ACTIVE"}
         )
         self.assertIn(grant_id, [g["id"] for g in alice_grants["grants"]])
+        listed_grant = next(g for g in alice_grants["grants"] if g["id"] == grant_id)
+        self.assertEqual(listed_grant["grant_id"], grant_id)
+        self.assertEqual(listed_grant["grant_id"], listed_grant["id"])
 
         # 机主不是被授权人，不能兑换 grant
         self.call_tool_error(
@@ -548,30 +552,29 @@ class McpStdioTests(unittest.TestCase):
         self.assertIs(tail["chain"]["valid"], True)
         self.assertGreater(len(tail["events"]), 0)
 
-        # 被授权人 bob 兑换授权：批准后按原文发放；一周内不限次数
+        # 被授权人 bob 兑换授权：机主显式 redacted 按脱敏全文发放；一周内不限次数
         fetched, fetched_text = self.call_tool_ok(
             bob,
             "clearlink_fetch_grant",
             {"grant_id": grant_id},
-            allow_secrets=True,
         )
         self.assertEqual(fetched["grant_id"], grant_id)
-        self.assertEqual(fetched["mode"], "original")
+        self.assertEqual(fetched["mode"], "redacted")
+        self.assertEqual(fetched["effective_mode"], "redacted")
         self.assertEqual(fetched["uses_left"], -1)
         self.assertTrue(fetched["unlimited"])
         self.assertIn("服务器采购", fetched["content"])
         self.assertIn("12 万元", fetched["content"])
-        self.assertIn("zhangwei@example.com", fetched["content"])
-        self.assertIn("sk-demo-1234567890abcdef", fetched["content"])
+        self.assertIn("[REDACTED:EMAIL]", fetched["content"])
+        self.assert_no_secrets(fetched_text)
         self.assertEqual(fetched["manifest"]["grant_id"], grant_id)
-        self.assertEqual(fetched["manifest"]["mode"], "original")
+        self.assertEqual(fetched["manifest"]["mode"], "redacted")
 
         # 再次兑换仍成功（不限次数，授权保持 ACTIVE）
         fetched2, _ = self.call_tool_ok(
             bob,
             "clearlink_fetch_grant",
             {"grant_id": grant_id},
-            allow_secrets=True,
         )
         self.assertEqual(fetched2["content"], fetched["content"])
         self.assertEqual(fetched2["uses_left"], -1)
@@ -580,6 +583,8 @@ class McpStdioTests(unittest.TestCase):
             bob, "clearlink_list_grants", {"status": "ACTIVE"}
         )
         self.assertIn(grant_id, [g["id"] for g in active_grants["grants"]])
+        for entry in active_grants["grants"]:
+            self.assertEqual(entry["grant_id"], entry["id"])
 
         checked_after, _ = self.call_tool_ok(
             bob, "clearlink_check_request", {"request_id": request_id}
@@ -642,6 +647,9 @@ class RunStdioUnitTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.bob = ClearLinkService(self.store, "bob")
 
+    def test_server_version_tracks_package_version(self) -> None:
+        self.assertEqual(SERVER_VERSION, PACKAGE_VERSION)
+
     def test_default_protocol_version_notifications_and_error_codes(self) -> None:
         lines = [
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
@@ -698,7 +706,7 @@ class RunStdioUnitTests(unittest.TestCase):
         self.assertEqual(init["result"]["protocolVersion"], DEFAULT_PROTOCOL_VERSION)
         self.assertIs(init["result"]["capabilities"]["tools"]["listChanged"], False)
         self.assertEqual(
-            init["result"]["serverInfo"], {"name": "clearlink", "version": "1.0.0"}
+            init["result"]["serverInfo"], {"name": "clearlink", "version": PACKAGE_VERSION}
         )
         self.assertEqual(messages[1]["id"], 2)
         self.assertEqual(messages[1]["result"], {})

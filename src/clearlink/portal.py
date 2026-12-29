@@ -60,6 +60,7 @@ _STATUS_TEXT = {
     "REVOKED": "已吊销",
     "USED": "已用完",
     "CLAIMED": "已领取",
+    "CANCELLED": "已取消",
 }
 
 _RELEASE_MODE_TEXT = {
@@ -221,8 +222,10 @@ p { margin: 0 0 10px; }
   word-break: break-word;
 }
 .banner-info { background: #eff6ff; border-color: #bfdbfe; color: #1e3a8a; }
+.banner-warn { background: #fffbeb; border-color: #fde68a; color: #92400e; font-weight: 700; }
 .banner-error { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
 .banner-success { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+mark { background: #fde68a; color: #451a03; padding: 0 2px; border-radius: 3px; }
 .tip {
   background: #f8fafc;
   border: 1px dashed #cbd5e1;
@@ -241,7 +244,7 @@ label {
   color: #334155;
   margin-bottom: 5px;
 }
-input[type="text"], input[type="search"], textarea {
+input[type="text"], input[type="search"], input[type="password"], textarea {
   width: 100%;
   min-height: 46px;
   padding: 10px 12px;
@@ -304,7 +307,7 @@ input:focus, textarea:focus {
 .st-APPROVED, .st-ACTIVE { background: #dcfce7; color: #166534; border-color: #a7f3d0; }
 .st-PARTIAL { background: #fef3c7; color: #92400e; border-color: #fcd34d; }
 .st-DENIED, .st-REVOKED { background: #fee2e2; color: #991b1b; border-color: #fca5a5; }
-.st-EXPIRED, .st-USED, .st-CLAIMED { background: #e2e8f0; color: #475569; border-color: #cbd5e1; }
+.st-EXPIRED, .st-USED, .st-CLAIMED, .st-CANCELLED { background: #e2e8f0; color: #475569; border-color: #cbd5e1; }
 .st-STALE { background: #ffedd5; color: #9a3412; border-color: #fdba74; }
 .st-UNKNOWN { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
 .pill {
@@ -498,6 +501,66 @@ tr:last-child td { border-bottom: none; }
   margin: 26px 0 32px;
   padding: 0 16px;
 }
+.zone-block { margin-bottom: 16px; }
+.knock-records { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.knock-records li {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 9px 11px;
+  background: #f8fafc;
+  font-size: 14px;
+}
+.knock-records li.current { border-color: #818cf8; background: #eef2ff; }
+.knock-records a { font-weight: 700; text-decoration: none; }
+.read-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e8f0;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  padding: 10px 16px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.read-topbar .read-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 14px; color: #475569; }
+.read-topbar .read-title { font-weight: 700; color: #0f172a; font-size: 16px; }
+.read-topbar .actions-row { margin-top: 0; }
+.md-body {
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 14px 16px;
+  line-height: 1.7;
+  color: #0f172a;
+  word-break: break-word;
+}
+.md-body h1, .md-body h2, .md-body h3, .md-body h4, .md-body h5, .md-body h6 {
+  margin: 14px 0 8px;
+  color: #0f172a;
+  line-height: 1.35;
+}
+.md-body p { margin: 0 0 10px; }
+.md-body ul, .md-body ol { margin: 0 0 10px; padding-left: 22px; }
+.md-body blockquote {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border-left: 4px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+}
+.md-body code {
+  background: #f1f5f9;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+.md-body pre code { background: transparent; padding: 0; }
+.md-body hr { border: none; border-top: 1px solid #e2e8f0; margin: 14px 0; }
 @media (min-width: 640px) {
   .wiki-row { flex-direction: row; gap: 10px; }
   .wiki-label { flex: 0 0 92px; padding-top: 2px; }
@@ -720,6 +783,167 @@ def _safe_str_list(value: Any) -> List[str]:
     return result
 
 
+def _highlight_text(value: Any, query: Any = "") -> str:
+    """对命中搜索关键词的文本做安全转义 + `<mark>` 高亮（绝不输出未转义 HTML）。"""
+    raw = "" if value is None else str(value)
+    query_text = str(query or "")
+    terms = [term for term in query_text.casefold().split() if term]
+    if not raw or not terms:
+        return esc(raw)
+    ordered_terms = sorted(set(terms), key=len, reverse=True)
+    pattern = re.compile(
+        "|".join(re.escape(term) for term in ordered_terms), re.IGNORECASE
+    )
+    parts: List[str] = []
+    cursor = 0
+    for match in pattern.finditer(raw):
+        start, end = match.span()
+        if start >= end:
+            continue
+        if start > cursor:
+            parts.append(esc(raw[cursor:start]))
+        parts.append("<mark>" + esc(raw[start:end]) + "</mark>")
+        cursor = end
+    if cursor < len(raw):
+        parts.append(esc(raw[cursor:]))
+    return "".join(parts)
+
+
+def _render_markdown_inline(text: str) -> str:
+    """在整体 HTML 转义之后仅插入受控 Markdown 行内标签，杜绝 XSS。"""
+    escaped = esc(text)
+    escaped = re.sub(
+        r"`([^`]+)`",
+        lambda match: "<code>" + match.group(1) + "</code>",
+        escaped,
+    )
+    escaped = re.sub(
+        r"\*\*(?=\S)(.+?)(?<=\S)\*\*",
+        r"<strong>\1</strong>",
+        escaped,
+    )
+    escaped = re.sub(
+        r"__(?=\S)(.+?)(?<=\S)__",
+        r"<strong>\1</strong>",
+        escaped,
+    )
+    escaped = re.sub(
+        r"(?<!\*)\*(?=\S)(.+?)(?<=\S)\*(?!\*)",
+        r"<em>\1</em>",
+        escaped,
+    )
+    escaped = re.sub(
+        r"(?<!_)_(?=\S)(.+?)(?<=\S)_(?!_)",
+        r"<em>\1</em>",
+        escaped,
+    )
+    return escaped
+
+
+def render_markdown_safe(text: Any = "") -> str:
+    """纯服务端轻量安全 Markdown 渲染：先严格转义，再输出白名单标签。"""
+    raw = "" if text is None else str(text)
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if not raw:
+        return ""
+    lines = raw.split("\n")
+    out: List[str] = []
+    paragraph: List[str] = []
+    list_type: Optional[str] = None
+    in_code = False
+    code_lines: List[str] = []
+
+    def flush_paragraph() -> None:
+        nonlocal paragraph
+        if paragraph:
+            out.append(
+                "<p>"
+                + "<br>".join(_render_markdown_inline(line) for line in paragraph)
+                + "</p>"
+            )
+            paragraph = []
+
+    def close_list() -> None:
+        nonlocal list_type
+        if list_type is not None:
+            out.append(f"</{list_type}>")
+            list_type = None
+
+    def flush_code() -> None:
+        nonlocal code_lines
+        out.append(
+            '<pre class="content-pre"><code>'
+            + esc("\n".join(code_lines))
+            + "</code></pre>"
+        )
+        code_lines = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if in_code:
+                flush_code()
+                in_code = False
+            else:
+                flush_paragraph()
+                close_list()
+                in_code = True
+                code_lines = []
+            continue
+        if in_code:
+            code_lines.append(line)
+            continue
+        if not stripped:
+            flush_paragraph()
+            close_list()
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if heading:
+            flush_paragraph()
+            close_list()
+            level = len(heading.group(1))
+            out.append(
+                f"<h{level}>"
+                + _render_markdown_inline(heading.group(2))
+                + f"</h{level}>"
+            )
+            continue
+        if re.match(r"^(-{3,}|\*{3,}|_{3,})$", stripped):
+            flush_paragraph()
+            close_list()
+            out.append("<hr>")
+            continue
+        if stripped.startswith(">"):
+            flush_paragraph()
+            close_list()
+            quote_text = stripped[1:].lstrip()
+            out.append(
+                "<blockquote>"
+                + _render_markdown_inline(quote_text)
+                + "</blockquote>"
+            )
+            continue
+        unordered = re.match(r"^[-*+]\s+(.*)$", stripped)
+        ordered = re.match(r"^\d+[.)]\s+(.*)$", stripped)
+        if unordered or ordered:
+            flush_paragraph()
+            wanted = "ul" if unordered else "ol"
+            if list_type != wanted:
+                close_list()
+                out.append(f"<{wanted}>")
+                list_type = wanted
+            item_text = (unordered or ordered).group(1)  # type: ignore[union-attr]
+            out.append("<li>" + _render_markdown_inline(item_text) + "</li>")
+            continue
+        close_list()
+        paragraph.append(stripped)
+    if in_code:
+        flush_code()
+    flush_paragraph()
+    close_list()
+    return "".join(out)
+
+
 def _portal_topbar(
     user: Any, csrf_token: str, *, active: str = "", pending_count: int = 0
 ) -> str:
@@ -750,7 +974,7 @@ def _portal_topbar(
     )
 
 
-def _render_wiki_card(wiki: Any) -> str:
+def _render_wiki_card(wiki: Any, query: str = "") -> str:
     """渲染安全 Wiki 摘要卡片：只输出白名单字段，绝不输出资源原文。"""
     if not isinstance(wiki, dict):
         return (
@@ -767,7 +991,7 @@ def _render_wiki_card(wiki: Any) -> str:
         '<div class="wiki-head"><h4>Wiki 摘要</h4>'
         f'<span class="pill pill-warn">wiki v{esc(version)}</span></div>'
     )
-    parts.append(f'<p class="wiki-abstract">{esc(abstract)}</p>')
+    parts.append(f'<p class="wiki-abstract">{_highlight_text(abstract, query)}</p>')
     for key, label, kind in _WIKI_FIELDS:
         values = _safe_str_list(wiki.get(key))
         if not values:
@@ -795,7 +1019,7 @@ def _render_allowed_purposes(allowed_purposes: Any) -> str:
     chips = "".join(f'<span class="chip chip-purpose">{esc(v)}</span>' for v in values)
     return (
         '<div class="purpose-hint">'
-        '<div class="k">推荐 / 允许用途（allowed_purposes）：申请用途请与以下列表保持一致</div>'
+        '<div class="k">推荐 / 允许用途：申请用途请与以下列表保持一致</div>'
         f'<div class="chips">{chips}</div>'
         "</div>"
     )
@@ -809,51 +1033,63 @@ def _resource_href(resource_id: str) -> str:
     return f'/portal/resource?id={esc(quote(resource_id, safe=""))}'
 
 
-def _render_direct_card(item: Dict[str, Any]) -> str:
+def _render_direct_card(item: Dict[str, Any], query: str = "") -> str:
     rid_raw = _resource_id(item)
     rid = esc(rid_raw)
-    title = esc(item.get("title") or rid_raw or "未命名资料")
+    title_raw = str(item.get("title") or rid_raw or "未命名资料")
+    title_safe = esc(title_raw)
+    title_html = _highlight_text(title_raw, query)
     zone = _zone_badge(item.get("zone"), item.get("zone_label"))
     category = str(item.get("category") or "").strip()
     category_html = (
-        f'<div class="muted">分类：{esc(category)}</div>' if category else ""
+        f'<div class="muted">分类：{_highlight_text(category, query)}</div>'
+        if category
+        else ""
     )
     href = _resource_href(rid_raw)
     return (
         '<article class="card item-card">'
         '<div class="card-head">'
-        f'<h3 class="item-title">{title}</h3>'
+        f'<h3 class="item-title">{title_html}</h3>'
         f"<div>{zone}<span class=\"pill\">可直接读取</span></div>"
         "</div>"
         f'<div class="muted mono">{rid}</div>'
         f"{category_html}"
         '<div class="actions-row">'
-        f'<a class="btn" href="{href}" aria-label="直接读取正文：{title}">直接读取正文</a>'
+        f'<a class="btn" href="{href}" aria-label="直接读取正文：{title_safe}">直接读取正文</a>'
         "</div>"
         "</article>"
     )
 
 
 def _render_gated_item(
-    item: Dict[str, Any], index: int
+    item: Dict[str, Any],
+    index: int,
+    *,
+    query: str = "",
+    checked_ids: Optional[set] = None,
 ) -> str:
     rid_raw = _resource_id(item)
     rid = esc(rid_raw)
-    title = esc(item.get("title") or rid_raw or "未命名资料")
+    title_raw = str(item.get("title") or rid_raw or "未命名资料")
+    title_safe = esc(title_raw)
+    title_html = _highlight_text(title_raw, query)
     zone = _zone_badge(item.get("zone"), item.get("zone_label"))
     access = str(item.get("access") or "").strip().lower()
     category = str(item.get("category") or "").strip()
     category_html = (
-        f'<div class="muted">分类：{esc(category)}</div>' if category else ""
+        f'<div class="muted">分类：{_highlight_text(category, query)}</div>'
+        if category
+        else ""
     )
     href = _resource_href(rid_raw)
     if access == "passthrough":
         wiki = item.get("wiki")
-        wiki_html = _render_wiki_card(wiki) if isinstance(wiki, dict) else ""
+        wiki_html = _render_wiki_card(wiki, query) if isinstance(wiki, dict) else ""
         return (
             '<article class="card item-card passthrough-card">'
             '<div class="card-head">'
-            f'<h3 class="item-title">{title}</h3>'
+            f'<h3 class="item-title">{title_html}</h3>'
             f'<div>{zone}<span class="pill pill-purple">通行模式</span></div>'
             "</div>"
             f'<div class="muted mono">{rid}</div>'
@@ -861,28 +1097,32 @@ def _render_gated_item(
             '<div class="tip">机主已开启通行模式（passthrough）：可直接读取正文，仍写入审计日志。</div>'
             f"{wiki_html}"
             '<div class="actions-row">'
-            f'<a class="btn" href="{href}" aria-label="直接读取正文：{title}">直接读取正文</a>'
+            f'<a class="btn" href="{href}" aria-label="直接读取正文：{title_safe}">直接读取正文</a>'
             "</div>"
             "</article>"
         )
     checkbox_id = f"pick-{index}"
-    wiki_html = _render_wiki_card(item.get("wiki"))
+    wiki_html = _render_wiki_card(item.get("wiki"), query)
     purposes_html = _render_allowed_purposes(item.get("allowed_purposes"))
+    checked_attr = " checked" if checked_ids and rid_raw in checked_ids else ""
+    zone_key = str(item.get("zone") or "").strip().upper()
+    approval_pill = "机主人工审批" if zone_key == "RED" else "需机主审批"
+    # 阅读流：先读 Wiki 摘要与允许用途，再决定是否勾选申请
     return (
         '<article class="card item-card" data-resource-id="' + rid + '">'
         '<div class="card-head">'
-        f'<h3 class="item-title">{title}</h3>'
-        f'<div>{zone}<span class="pill pill-warn">需机主审批</span></div>'
+        f'<h3 class="item-title">{title_html}</h3>'
+        f'<div>{zone}<span class="pill pill-warn">{approval_pill}</span></div>'
         "</div>"
         f'<div class="muted mono">{rid}</div>'
         f"{category_html}"
-        f'<label class="pick-row" for="{checkbox_id}">'
-        f'<input type="checkbox" id="{checkbox_id}" name="resource_id" '
-        f'value="{rid}" aria-label="选择申请：{title}">'
-        "<span>勾选申请该资料</span>"
-        "</label>"
         f"{wiki_html}"
         f"{purposes_html}"
+        f'<label class="pick-row" for="{checkbox_id}">'
+        f'<input type="checkbox" id="{checkbox_id}" name="resource_id" '
+        f'value="{rid}"{checked_attr} aria-label="选择申请：{title_safe}">'
+        "<span>勾选申请该资料</span>"
+        "</label>"
         "</article>"
     )
 
@@ -896,6 +1136,10 @@ def render_portal_login(
     message: str = "",
     error: str = "",
     gateway_hint: str = "",
+    notice: str = "",
+    invite_code: str = "",
+    claim_label: str = "",
+    knock_values: Optional[Dict[str, Any]] = None,
 ) -> str:
     """未登录门户入口页：配对邀请码加入 + 向机主主动敲门建联，双卡片并排/移动端堆叠。"""
     hint_html = ""
@@ -903,8 +1147,19 @@ def render_portal_login(
         hint_html = (
             '<div class="tip">网关提示：' + esc(gateway_hint) + "</div>"
         )
+    notice_html = ""
+    if notice:
+        notice_html = (
+            f'<div class="banner banner-warn" role="status">{esc(notice)}</div>'
+        )
+    values = knock_values if isinstance(knock_values, dict) else {}
+    knock_name = str(values.get("requester_name") or "")
+    knock_user_id = str(values.get("requested_user_id") or "")
+    knock_org = str(values.get("org") or "")
+    knock_purpose = str(values.get("purpose") or "")
     body = (
         '<main class="container container-narrow">'
+        f"{notice_html}"
         '<div class="hero">'
         "<h1>ClearLink 访客协作门户</h1>"
         '<p>跨网络安全协作入口：输入机主发的配对邀请码立即加入，'
@@ -924,6 +1179,7 @@ def render_portal_login(
         '<div class="field">'
         '<label for="claim-code">配对邀请码或完整邀请链接</label>'
         '<input type="text" id="claim-code" name="code" required maxlength="512" '
+        f'value="{esc(invite_code)}" '
         'placeholder="clpair_... 或 clearlink-invite://v1?url=...&amp;code=clpair_..." '
         'aria-label="配对邀请码或完整邀请链接" spellcheck="false" autocapitalize="off">'
         '<div class="hint">支持直接粘贴整段邀请链接；配对码一次性使用，请勿公开分享。</div>'
@@ -931,6 +1187,7 @@ def render_portal_login(
         '<div class="field">'
         '<label for="claim-label">设备名称（可选）</label>'
         '<input type="text" id="claim-label" name="label" maxlength="120" '
+        f'value="{esc(claim_label)}" '
         'placeholder="例如：手机 Chrome / 图书馆电脑" aria-label="设备名称（可选）">'
         "</div>"
         '<button type="submit" class="btn btn-block btn-lg">使用配对码加入协作</button>'
@@ -942,33 +1199,54 @@ def render_portal_login(
         '<p class="muted">没有配对码？填写你的称呼与协作目的，机主会在审批台收到建联申请；'
         "同意后即可回到本页进入协作工作台。</p>"
         '<form method="post" action="/portal/knock" autocomplete="off" enctype="application/x-www-form-urlencoded">'
-        f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
+        f"<input type='hidden' name='csrf_token' value=\"{esc(csrf_token)}\">"
         '<div class="field">'
         '<label for="knock-name">你的称呼（必填）</label>'
         '<input type="text" id="knock-name" name="requester_name" required maxlength="80" '
+        f'value="{esc(knock_name)}" '
         'placeholder="例如：李同学（张老师课题组）" aria-label="你的称呼（必填）">'
         "</div>"
         '<div class="field">'
         '<label for="knock-user-id">希望使用的账号 ID（可选）</label>'
         '<input type="text" id="knock-user-id" name="requested_user_id" maxlength="64" '
+        f'value="{esc(knock_user_id)}" '
         'placeholder="例如：bob" aria-label="希望使用的账号 ID（可选）" '
         'spellcheck="false" autocapitalize="off">'
         "</div>"
         '<div class="field">'
         '<label for="knock-org">团队 / 单位（可选）</label>'
         '<input type="text" id="knock-org" name="org" maxlength="80" '
+        f'value="{esc(knock_org)}" '
         'placeholder="例如：某高校海洋科学学院" aria-label="团队或单位（可选）">'
         "</div>"
         '<div class="field">'
         '<label for="knock-purpose">协作目的与说明（必填）</label>'
         '<textarea id="knock-purpose" name="purpose" required maxlength="500" rows="4" '
-        'placeholder="说明你的身份、合作课题与希望访问的资料范围" '
-        'aria-label="协作目的与说明（必填）"></textarea>'
+        f'placeholder="说明你的身份、合作课题与希望访问的资料范围" '
+        f'aria-label="协作目的与说明（必填）">{esc(knock_purpose)}</textarea>'
         "</div>"
         '<button type="submit" class="btn btn-block btn-lg">提交建联申请</button>'
         "</form>"
         "</section>"
         "</div>"
+        # 卡片 3：已有访问令牌（Token）直接登录（独立限流，绝不回填明文）
+        '<section class="card" aria-labelledby="token-login-title">'
+        '<h2 id="token-login-title">已有访问令牌（Token）直接登录</h2>'
+        '<p class="muted">若机主已向你签发个人访问令牌（<code>cltok_...</code>），'
+        "可直接粘贴登录；仅填写机主签发的个人访问令牌，切勿填写配对码或敲门凭证，"
+        "令牌不会回显在本页。</p>"
+        '<form method="post" action="/portal/login" autocomplete="off" enctype="application/x-www-form-urlencoded">'
+        f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
+        '<div class="field">'
+        '<label for="portal-token">个人访问令牌（Token）</label>'
+        '<input type="password" id="portal-token" name="token" required maxlength="512" '
+        'autocomplete="off" spellcheck="false" autocapitalize="off" '
+        'placeholder="cltok_..." aria-label="个人访问令牌（Token）">'
+        '<div class="hint">令牌仅通过 HTTPS 安全提交，校验成功后才写入受保护 Cookie。</div>'
+        "</div>"
+        '<button type="submit" class="btn btn-block btn-lg">使用访问令牌登录</button>'
+        "</form>"
+        "</section>"
         '<div class="tip">绿色区资料可直接读取；黄色区资料展示 Wiki 摘要，需勾选后批量申请，'
         "机主批准后按原文发放；红色区按机主策略需人工审批或处于通行模式。</div>"
         f"{_PORTAL_FOOTER}"
@@ -983,9 +1261,15 @@ def render_knock_status(
     csrf_token: str,
     message: str = "",
     error: str = "",
+    knock_records: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """敲门（建联申请）等待与领取页：PENDING 自动刷新，APPROVED 可领取进入工作台。"""
     data = status_data if isinstance(status_data, dict) else {}
+    records_data = (
+        [record for record in knock_records if isinstance(record, dict)]
+        if isinstance(knock_records, (list, tuple))
+        else []
+    )
     status = str(data.get("status") or "").strip().upper()
     request_id = str(data.get("request_id") or data.get("id") or "").strip()
     requester_name = str(data.get("requester_name") or "").strip()
@@ -1042,6 +1326,14 @@ def render_knock_status(
             if request_id
             else ""
         )
+        cancel_form = (
+            '<form method="post" action="/portal/knock-cancel" class="actions-row" autocomplete="off">'
+            f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
+            f"{request_id_input}"
+            '<button type="submit" class="btn btn-secondary" '
+            'aria-label="放弃当前等待（取消本次敲门）">放弃当前等待（取消本次敲门）</button>'
+            "</form>"
+        )
         content = (
             '<section class="card" aria-labelledby="knock-status-title">'
             '<div class="card-head">'
@@ -1058,7 +1350,8 @@ def render_knock_status(
             '<button type="submit" class="btn btn-secondary btn-lg" '
             'aria-label="刷新审批状态">刷新审批状态</button>'
             "</form>"
-            '<p class="muted">若长时间未通过，可返回登录页重新提交或通过其他方式联系机主。</p>'
+            f"{cancel_form}"
+            '<p class="muted">若长时间未通过，可返回登录页重新提交、取消当前等待，或通过其他方式联系机主。</p>'
             '<p><a class="btn btn-secondary" href="/portal">返回登录页</a></p>'
             "</section>"
         )
@@ -1097,6 +1390,9 @@ def render_knock_status(
         elif status == "CLAIMED":
             heading = "该建联申请已领取"
             fallback_reason = "领取凭据已使用；若已加入协作，可直接访问工作台或重新登录。"
+        elif status == "CANCELLED":
+            heading = "本次建联申请已取消"
+            fallback_reason = "你已取消本次敲门申请，可返回登录页重新提交建联申请。"
         else:
             heading = "建联申请当前不可领取"
             fallback_reason = "申请状态异常或不可用，请返回登录页重新发起建联申请。"
@@ -1118,6 +1414,44 @@ def render_knock_status(
             "</section>"
         )
 
+    history_html = ""
+    if records_data:
+        record_items: List[str] = []
+        for record in records_data:
+            rec_id = str(record.get("request_id") or record.get("id") or "").strip()
+            if not rec_id:
+                continue
+            rec_status = str(record.get("status") or "").strip().upper()
+            rec_name = str(record.get("requester_name") or "").strip() or "未命名申请"
+            rec_purpose = str(record.get("purpose") or "").strip()
+            purpose_preview = rec_purpose[:36] + ("…" if len(rec_purpose) > 36 else "")
+            current_cls = " current" if rec_id == request_id else ""
+            current_tag = ' <span class="pill pill-purple">当前查看</span>' if current_cls else ""
+            link_href = (
+                "/portal/knock-status?request_id=" + quote(rec_id, safe="")
+            )
+            record_items.append(
+                f'<li class="{current_cls.strip()}">'
+                f'<a href="{esc(link_href)}">{esc(rec_name)}</a>'
+                f' <span class="pill">{_status_badge(rec_status) if rec_status else "状态未知"}</span>'
+                f"{current_tag}"
+                f'<div class="muted mono">{esc(rec_id)}</div>'
+                + (
+                    f'<div class="muted">用途摘要：{esc(purpose_preview)}</div>'
+                    if purpose_preview
+                    else ""
+                )
+                + "</li>"
+            )
+        if record_items:
+            history_html = (
+                '<section class="card" aria-labelledby="knock-history-title">'
+                '<h2 id="knock-history-title">我的敲门申请记录</h2>'
+                '<p class="muted">浏览器本地最多保留最近 3 条敲门申请，可点击切换查看。</p>'
+                f'<ul class="knock-records">{"".join(record_items)}</ul>'
+                "</section>"
+            )
+
     body = (
         '<main class="container container-narrow">'
         '<div class="page-head">'
@@ -1126,6 +1460,7 @@ def render_knock_status(
         "</div>"
         f"{_flash(message, error)}"
         f"{content}"
+        f"{history_html}"
         f"{_PORTAL_FOOTER}"
         "</main>"
     )
@@ -1145,8 +1480,11 @@ def render_portal_workspace(
     message: str = "",
     error: str = "",
     pending_requests_count: int = 0,
+    form_purpose: str = "",
+    form_question: str = "",
+    checked_ids: Optional[List[str]] = None,
 ) -> str:
-    """已登录主工作台：绿色区直读 + 黄色区 Wiki 摘要与一次性批量申请。"""
+    """已登录主工作台：绿色区直读 + 黄色区/红色人工区分别展示 Wiki 与批量申请。"""
     info = _user_info(user)
     items = (
         [item for item in catalog_items if isinstance(item, dict)]
@@ -1155,39 +1493,74 @@ def render_portal_workspace(
     )
     query_text = str(query or "")
     pending = _safe_count(pending_requests_count)
+    purpose_value = str(form_purpose or "")
+    question_value = str(form_question or "")
+    checked_set = {
+        str(entry).strip()
+        for entry in (checked_ids or [])
+        if str(entry).strip()
+    }
 
     direct_items: List[Dict[str, Any]] = []
-    gated_items: List[Dict[str, Any]] = []
+    amber_items: List[Dict[str, Any]] = []
+    red_items: List[Dict[str, Any]] = []
     for item in items:
         zone = str(item.get("zone") or "").strip().upper()
         access = str(item.get("access") or "").strip().lower()
         if zone == "GREEN" or access == "free":
             direct_items.append(item)
+        elif zone == "RED":
+            red_items.append(item)
         else:
-            gated_items.append(item)
+            amber_items.append(item)
+    gated_items = amber_items + red_items
 
     if direct_items:
-        direct_html = "".join(_render_direct_card(item) for item in direct_items)
+        direct_html = "".join(
+            _render_direct_card(item, query=query_text) for item in direct_items
+        )
     else:
         direct_html = (
             '<div class="empty empty-inline">当前没有可直接读取的绿色区资料。</div>'
         )
 
-    if gated_items:
-        gated_cards = "".join(
-            _render_gated_item(item, idx)
-            for idx, item in enumerate(gated_items, start=1)
+    # 黄色区与红色区使用全局递增索引生成唯一复选框 id
+    amber_html_parts: List[str] = []
+    red_html_parts: List[str] = []
+    card_index = 1
+    for item in amber_items:
+        amber_html_parts.append(
+            _render_gated_item(
+                item,
+                card_index,
+                query=query_text,
+                checked_ids=checked_set,
+            )
         )
-    else:
-        gated_cards = (
-            '<div class="empty empty-inline">当前没有需要审批的黄色区或受限红色区资料。</div>'
+        card_index += 1
+    for item in red_items:
+        red_html_parts.append(
+            _render_gated_item(
+                item,
+                card_index,
+                query=query_text,
+                checked_ids=checked_set,
+            )
         )
+        card_index += 1
+    amber_cards_html = "".join(amber_html_parts) or (
+        '<div class="empty empty-inline">当前没有需要黄色区机主审批的资料。</div>'
+    )
+    red_cards_html = "".join(red_html_parts) or (
+        '<div class="empty empty-inline">当前没有需要红色区机主人工审批的资料。</div>'
+    )
 
     query_summary = ""
     if query_text.strip():
         query_summary = (
             '<div class="banner banner-info">当前搜索：'
-            f"<strong>{esc(query_text)}</strong> "
+            f"<strong>{esc(query_text)}</strong> 共匹配 "
+            f"<strong>{len(items)}</strong> 项"
             '（<a href="/portal">清空搜索</a>）</div>'
         )
 
@@ -1222,30 +1595,57 @@ def render_portal_workspace(
         "</section>"
     )
 
+    if gated_items:
+        zone_sections_html = (
+            '<div id="amber-zone" class="zone-block">'
+            '<div class="panel-head">'
+            '<h3 id="amber-zone-heading">黄色区 · 需机主审批</h3>'
+            f'<span class="pill pill-warn">{len(amber_items)} 项</span>'
+            "</div>"
+            '<p class="panel-desc">黄色区资料仅展示安全 Wiki 摘要与允许用途，不展示原文；'
+            "请先阅读摘要，再在卡片底部勾选所需资料后一次性提交批量申请。</p>"
+            f"{amber_cards_html}"
+            "</div>"
+            '<div id="red-zone" class="zone-block">'
+            '<div class="panel-head">'
+            '<h3 id="red-zone-heading">红色区 · 机主人工审批</h3>'
+            f'<span class="pill pill-warn">{len(red_items)} 项</span>'
+            "</div>"
+            '<p class="panel-desc">红色区资料按机主策略仅开放「机主人工审批」或「通行模式」时才出现；'
+            "人工审批同样先读 Wiki 摘要再勾选申请，机主批准后按原文发放。</p>"
+            f"{red_cards_html}"
+            "</div>"
+        )
+    else:
+        zone_sections_html = (
+            '<div class="empty empty-inline">当前没有需要审批的黄色区或受限红色区资料。</div>'
+        )
+
     gated_section = (
         '<section class="panel" aria-labelledby="gated-zone-heading">'
         '<div class="panel-head">'
-        '<h2 id="gated-zone-heading">黄色区（机主审批区，先看 Wiki 再批量申请）</h2>'
+        '<h2 id="gated-zone-heading">需审批资料（先读摘要再勾选）</h2>'
         f'<span class="pill pill-warn">{len(gated_items)} 项</span>'
         "</div>"
-        '<p class="panel-desc">黄色区与机主开放人工审批的红色区仅展示安全 Wiki 摘要，不展示原文；'
-        "勾选所需资料后一次性提交批量申请，机主批准后即可读取原文。"
+        '<p class="panel-desc">黄色区（机主审批）与红色区（机主人工审批）已分开展示；'
+        "每张卡片先展示 Wiki 摘要与允许用途，再决定是否勾选申请。"
         "若某项处于通行模式，则无需勾选，可直接读取正文。</p>"
         '<form method="post" action="/portal/request-access" autocomplete="off">'
         f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
-        f"{gated_cards}"
-        '<div class="batch-box">'
+        f"{zone_sections_html}"
+        '<div class="batch-box" id="batch-box">'
         "<h3>批量申请信息</h3>"
         '<div class="field">'
         '<label for="portal-purpose">申请用途 purpose（必填）</label>'
         '<input type="text" id="portal-purpose" name="purpose" required maxlength="200" '
+        f'value="{esc(purpose_value)}" '
         'placeholder="例如：近岸赤潮联合研究" aria-label="申请用途（必填）">'
         "</div>"
         '<div class="field">'
         '<label for="portal-question">具体问题 question（可选）</label>'
         '<textarea id="portal-question" name="question" rows="3" maxlength="1000" '
         'placeholder="可选：说明你希望从这些资料回答的问题" '
-        'aria-label="具体问题（可选）"></textarea>'
+        f'aria-label="具体问题（可选）">{esc(question_value)}</textarea>'
         "</div>"
         '<button type="submit" class="btn btn-block btn-lg">提交所选文件的批量申请</button>'
         '<p class="muted">提交后申请会出现在机主审批台；机主批准后，可在'
@@ -1262,7 +1662,10 @@ def render_portal_workspace(
         "<div><h1>资源目录与协作申请</h1>"
         '<p class="muted">绿色区可直接读取；黄色区先看 Wiki 摘要再批量申请；'
         "红色区按机主策略需人工审批或处于通行模式。</p></div>"
+        '<div class="actions-row">'
+        '<a class="btn btn-secondary" href="#batch-box">直达批量申请提交区</a>'
         f'<span class="pill pill-purple">共 {len(items)} 条资料</span>'
+        "</div>"
         "</div>"
         f"{_flash(message, error)}"
         f"{pending_tip}"
@@ -1332,11 +1735,11 @@ def render_portal_resource(
         )
         if grant_id:
             meta_items.append(
-                f'<div><span class="k">授权编号 grant_id</span><span class="v mono">{esc(grant_id)}</span></div>'
+                f'<div><span class="k">授权编号</span><span class="v mono">{esc(grant_id)}</span></div>'
             )
         if expires_at:
             meta_items.append(
-                f'<div><span class="k">授权有效期至 UTC</span><span class="v mono">{esc(expires_at)}</span></div>'
+                f'<div><span class="k">有效期至（UTC）</span><span class="v mono">{esc(expires_at)}</span></div>'
             )
         if unlimited is True:
             uses_text = "不限次数（按原文发放，内容更新后仍有效）"
@@ -1383,11 +1786,183 @@ def render_portal_resource(
         '<span class="pill">已转义安全展示</span>'
         "</div>"
         f'<div class="kv">{"".join(meta_items)}</div>'
+        "<!--email_off-->"
         f'<pre class="content-pre" tabindex="0" aria-label="资源正文内容">{esc(content)}</pre>'
+        "<!--/email_off-->"
         '<div class="actions-row">'
-        '<a class="btn btn-secondary" href="/portal">返回工作台</a>'
+        + (
+            f'<a class="btn" href="/portal/download/{quote(grant_id, safe="")}" download '
+            'aria-label="下载原文文件">下载文件</a>'
+            if from_grant and grant_id
+            else ""
+        )
+        + '<a class="btn btn-secondary" href="/portal">返回工作台</a>'
         '<a class="btn btn-secondary" href="/portal/requests">返回我的申请</a>'
         "</div>"
+        "</section>"
+        f"{_PORTAL_FOOTER}"
+        "</main>"
+    )
+    return _document(f"{title} · ClearLink 访客协作门户", body)
+
+
+def _is_markdown_resource(data: Dict[str, Any]) -> bool:
+    """判断资源是否为 Markdown 文本（按 media_type / 文件名 / 扩展名）。"""
+    media_type = str(data.get("media_type") or "").strip().lower()
+    if "markdown" in media_type or media_type in ("text/x-markdown", "text/md"):
+        return True
+    for key in ("filename", "file_name", "resource_id"):
+        name = str(data.get(key) or "").strip().lower()
+        if name.endswith((".md", ".markdown", ".mdown")):
+            return True
+    return False
+
+
+def render_portal_reading(
+    *,
+    user: Dict[str, Any],
+    resource_data: Dict[str, Any],
+    csrf_token: str,
+    grant_id: str = "",
+    view: str = "",
+    remaining_text: str = "",
+) -> str:
+    """授权原文阅读页（GET PRG 落地页）：吸顶信息栏、原生下载、安全 Markdown 渲染。"""
+    data = resource_data if isinstance(resource_data, dict) else {}
+    manifest = data.get("manifest") if isinstance(data.get("manifest"), dict) else {}
+    rid_raw = str(data.get("resource_id") or data.get("id") or "").strip()
+    title = str(data.get("title") or rid_raw or "资源正文").strip() or "资源正文"
+    zone = data.get("zone")
+    zone_label = str(data.get("zone_label") or manifest.get("zone_label") or "").strip()
+    mode = str(data.get("mode") or manifest.get("mode") or "").strip()
+    mode_label = str(data.get("mode_label") or _RELEASE_MODE_TEXT.get(mode, mode)).strip()
+    grant_text = str(data.get("grant_id") or grant_id or manifest.get("grant_id") or "").strip()
+    expires_at = str(
+        data.get("expires_at")
+        or data.get("grant_expires_at")
+        or manifest.get("expires_at")
+        or ""
+    ).strip()
+    content = data.get("content")
+    if content is None:
+        content = ""
+    if not isinstance(content, str):
+        content = str(content)
+
+    is_markdown = _is_markdown_resource(data)
+    view_norm = str(view or "").strip().lower()
+    if view_norm not in ("raw", "pretty"):
+        view_norm = "pretty" if is_markdown else "raw"
+
+    download_href = "/portal/download/" + quote(grant_text, safe="")
+    meta_bits: List[str] = []
+    meta_bits.append(
+        f'<span class="read-title">{esc(title)}</span>'
+    )
+    meta_bits.append(_zone_badge(zone, zone_label))
+    if mode_label:
+        meta_bits.append(
+            f'<span class="pill pill-purple">释放形态：{esc(mode_label)}</span>'
+        )
+    if expires_at:
+        meta_bits.append(
+            f'<span class="muted mono">有效期至（UTC）：{esc(expires_at)}</span>'
+        )
+    if remaining_text:
+        meta_bits.append(
+            f'<span class="pill pill-warn">{esc(remaining_text)}</span>'
+        )
+
+    sticky_actions: List[str] = []
+    if grant_text:
+        sticky_actions.append(
+            f'<a class="btn" href="{esc(download_href)}" download '
+            'aria-label="下载原文文件">下载文件</a>'
+        )
+    sticky_actions.append(
+        '<a class="btn btn-secondary" href="/portal/requests">返回我的申请</a>'
+    )
+    sticky_actions.append(
+        '<a class="btn btn-secondary" href="/portal">返回工作台</a>'
+    )
+    sticky_bar = (
+        '<div class="read-topbar" role="region" aria-label="阅读信息与操作">'
+        f'<div class="read-meta">{"".join(meta_bits)}</div>'
+        f'<div class="actions-row">{"".join(sticky_actions)}</div>'
+        "</div>"
+    )
+
+    content_view = ""
+    if is_markdown:
+        if view_norm == "pretty":
+            raw_href = "/portal/read/" + quote(grant_text, safe="") + "?view=raw"
+            pretty_href = "/portal/read/" + quote(grant_text, safe="") + "?view=pretty"
+            content_view = (
+                '<div class="actions-row" style="margin-top:0">'
+                f'<a class="btn btn-secondary" href="{esc(pretty_href)}">美化预览</a>'
+                f'<a class="btn btn-secondary" href="{esc(raw_href)}">源码视图</a>'
+                '<span class="pill">安全 Markdown 渲染（纯服务端转义）</span>'
+                "</div>"
+                f'<div class="md-body">{render_markdown_safe(content)}</div>'
+            )
+        else:
+            raw_href = "/portal/read/" + quote(grant_text, safe="") + "?view=raw"
+            pretty_href = "/portal/read/" + quote(grant_text, safe="") + "?view=pretty"
+            content_view = (
+                '<div class="actions-row" style="margin-top:0">'
+                f'<a class="btn btn-secondary" href="{esc(pretty_href)}">美化预览</a>'
+                f'<a class="btn btn-secondary" href="{esc(raw_href)}">源码视图</a>'
+                '<span class="pill">源码视图（已转义）</span>'
+                "</div>"
+                f'<pre class="content-pre" tabindex="0" aria-label="资源正文内容">{esc(content)}</pre>'
+            )
+    else:
+        content_view = (
+            '<pre class="content-pre" tabindex="0" aria-label="资源正文内容">'
+            f"{esc(content)}</pre>"
+        )
+
+    grant_notice = (
+        '<div class="banner banner-success" role="status">'
+        "已通过机主批准并凭授权读取原文；本次读取已写入审计日志。"
+        "</div>"
+    )
+    info_rows: List[str] = []
+    if rid_raw:
+        info_rows.append(
+            f'<div><span class="k">资源编号</span><span class="v mono">{esc(rid_raw)}</span></div>'
+        )
+    if grant_text:
+        info_rows.append(
+            f'<div><span class="k">授权编号</span><span class="v mono">{esc(grant_text)}</span></div>'
+        )
+    if mode_label:
+        info_rows.append(
+            f'<div><span class="k">释放形态</span><span class="v">{esc(mode_label)}</span></div>'
+        )
+    if expires_at:
+        info_rows.append(
+            f'<div><span class="k">有效期至（UTC）</span><span class="v mono">{esc(expires_at)}</span></div>'
+        )
+    if remaining_text:
+        info_rows.append(
+            f'<div><span class="k">剩余时间</span><span class="v">{esc(remaining_text)}</span></div>'
+        )
+
+    body = (
+        f"{_portal_topbar(user, csrf_token, active='requests')}"
+        f"{sticky_bar}"
+        '<main class="container">'
+        f"{grant_notice}"
+        '<section class="card" aria-labelledby="reading-content-title">'
+        '<div class="card-head">'
+        '<h2 id="reading-content-title">原文阅读</h2>'
+        '<span class="pill">已转义安全展示</span>'
+        "</div>"
+        f'<div class="kv">{"".join(info_rows)}</div>'
+        "<!--email_off-->"
+        f"{content_view}"
+        "<!--/email_off-->"
         "</section>"
         f"{_PORTAL_FOOTER}"
         "</main>"
@@ -1445,14 +2020,17 @@ def _render_request_item(
         )
         if grant_expires_at:
             grant_meta += (
-                f'<div class="muted mono">有效期至 UTC：{esc(grant_expires_at)}</div>'
+                f'<div class="muted mono">有效期至（UTC）：{esc(grant_expires_at)}</div>'
             )
         if grant_status == "ACTIVE":
+            read_href = "/portal/read/" + quote(grant_id, safe="")
             grant_html = (
                 '<div class="alert alert-success">'
                 f"<div>授权有效，可读取已批准原文。{_status_badge('ACTIVE')}</div>"
                 f"{grant_meta}"
-                f'<div class="actions-row">{_redeem_form(grant_id, csrf_token)}</div>'
+                f'<div class="actions-row">{_redeem_form(grant_id, csrf_token)}'
+                f'<a class="btn btn-secondary btn-lg" href="{esc(read_href)}">'
+                "打开原文阅读页</a></div>"
                 "</div>"
             )
         elif grant_status == "REVOKED":
@@ -1537,23 +2115,23 @@ def render_portal_requests(
         meta_bits: List[str] = []
         if purpose:
             meta_bits.append(
-                f'<div><span class="k">申请用途 purpose</span><span class="v">{esc(purpose)}</span></div>'
+                f'<div><span class="k">申请用途</span><span class="v">{esc(purpose)}</span></div>'
             )
         if question:
             meta_bits.append(
-                f'<div><span class="k">具体问题 question</span><span class="v">{esc(question)}</span></div>'
+                f'<div><span class="k">具体问题</span><span class="v">{esc(question)}</span></div>'
             )
         if created_at:
             meta_bits.append(
-                f'<div><span class="k">创建时间 UTC</span><span class="v mono">{esc(created_at)}</span></div>'
+                f'<div><span class="k">提交时间（UTC）</span><span class="v mono">{esc(created_at)}</span></div>'
             )
         if expires_at:
             meta_bits.append(
-                f'<div><span class="k">过期时间 UTC</span><span class="v mono">{esc(expires_at)}</span></div>'
+                f'<div><span class="k">有效期至（UTC）</span><span class="v mono">{esc(expires_at)}</span></div>'
             )
         if decided_at:
             meta_bits.append(
-                f'<div><span class="k">决定时间 UTC</span><span class="v mono">{esc(decided_at)}</span></div>'
+                f'<div><span class="k">审批时间（UTC）</span><span class="v mono">{esc(decided_at)}</span></div>'
             )
         meta_html = f'<div class="kv">{"".join(meta_bits)}</div>' if meta_bits else ""
         decision_note_html = (
@@ -1657,7 +2235,7 @@ def render_portal_requests(
             '<div class="table-wrap"><table>'
             "<thead><tr>"
             "<th>授权编号</th><th>资源</th><th>分区</th><th>状态</th>"
-            "<th>有效期至 UTC</th><th>次数</th><th>操作 / 状态说明</th>"
+            "<th>有效期至（UTC）</th><th>次数</th><th>操作 / 状态说明</th>"
             "</tr></thead>"
             f'<tbody>{"".join(grant_rows)}</tbody></table></div>'
         )
@@ -1667,6 +2245,15 @@ def render_portal_requests(
             "机主批准申请后，授权会出现在这里。</div>"
         )
 
+    has_pending = any(
+        str(req.get("status") or "").strip().upper() == "PENDING"
+        for req in requests_data
+    )
+    refresh_note = (
+        "提示：存在待审批申请，本页每 15 秒自动刷新一次；也可随时点击右上角「刷新申请状态」。"
+        if has_pending
+        else "提示：本页不会自动轮询；如需查看最新审批结果，请点击右上角「刷新申请状态」。"
+    )
     body = (
         f"{_portal_topbar(user, csrf_token, active='requests')}"
         '<main class="container">'
@@ -1679,7 +2266,7 @@ def render_portal_requests(
         "刷新申请状态</button></form>"
         "</div>"
         f"{_flash(message, error)}"
-        '<p class="muted">提示：本页不会自动轮询；如需查看最新审批结果，请点击右上角「刷新申请状态」。</p>'
+        f'<p class="muted">{esc(refresh_note)}</p>'
         '<section class="panel" aria-labelledby="my-requests-heading">'
         '<div class="panel-head">'
         '<h2 id="my-requests-heading">我发起的批量申请</h2>'
@@ -1697,7 +2284,11 @@ def render_portal_requests(
         f"{_PORTAL_FOOTER}"
         "</main>"
     )
-    return _document("我的申请与原文 · ClearLink 访客协作门户", body)
+    return _document(
+        "我的申请与原文 · ClearLink 访客协作门户",
+        body,
+        refresh_seconds=15 if has_pending else None,
+    )
 
 
 def _safe_back_href(back_href: Any) -> str:
@@ -1745,8 +2336,10 @@ __all__ = [
     "esc",
     "parse_cookies",
     "render_knock_status",
+    "render_markdown_safe",
     "render_portal_error",
     "render_portal_login",
+    "render_portal_reading",
     "render_portal_requests",
     "render_portal_resource",
     "render_portal_workspace",

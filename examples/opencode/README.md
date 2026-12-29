@@ -59,15 +59,17 @@ OpenCode 在项目根目录读取 `opencode.json`。两种做法任选其一：
    - 调用 `clearlink_search_catalog` 查看绿色区/黄色区目录与 Wiki 摘要；
    - 调用 `clearlink_request_access` 一次性提交多条 `items`（批量申请）；
    - 调用 `clearlink_check_request` 查看进度。
-5. Alice 在审批台看到待审批批次，逐项选择批准/拒绝，并可降低释放形态（例如把 `original` 降为 `redacted`），一次性提交。
-6. Bob 再调用 `clearlink_check_request` 查看结果；对已批准的条目调用 `clearlink_fetch_grant` 兑换短时一次性授权，获得摘要/摘录/脱敏全文/原文（取决于机主批准形态）。
+5. Alice 在审批台看到待审批批次，逐项选择批准/拒绝并一键整批提交；**当前 v1.0.x 批准后统一按原文 `original` 发放**（审批台不再提供把原文降级为 `redacted` / 摘要 / 摘录的选项）。
+6. Bob 再调用 `clearlink_check_request` 查看结果；对已批准的条目调用 `clearlink_fetch_grant` 兑换授权，获得最新原文。授权默认 **7 天内有效、不限次数**，资源内容后续更新后仍可兑换（仅归属/分区/红色区策略变化、过期或机主手动吊销时失效）。
+
+> **后续规划说明**：`release.py` 保留 `summary` / `excerpt` / `redacted` / `original` 四种释放形态，仅用于库调用与回归；v1.1 / v1.2 计划恢复分级释放（可选脱敏/摘要、高敏默认不选、支持锁定版本与“仅本次”），但当前版本不宣称已提供降级释放。
 
 ### 方式二：Alice 也用 OpenCode（MCP 工具面）
 
 Alice 的项目使用 `alice.opencode.json` 对应的 `opencode.json`，在 OpenCode 中可调用：
 
 - `clearlink_list_approvals` 查看待审批批次；
-- `clearlink_decide_batch` 一次性对整批条目给出 `approve` / `deny`（可指定 `approved_mode`，只能等于或低于请求形态）；
+- `clearlink_decide_batch` 一次性对整批条目给出 `approve` / `deny`（`approved_mode` 为兼容字段仅校验枚举，批准后统一按原文发放；可用 `grant_ttl_seconds` 自定义授权有效期）；
 - `clearlink_publish_wiki` 为自己的黄色区资源发布/更新 Wiki 摘要；
 - `clearlink_audit_tail` 查看审计事件与哈希链校验结果。
 

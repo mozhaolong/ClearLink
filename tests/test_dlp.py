@@ -88,6 +88,75 @@ class DlpDetectionTests(unittest.TestCase):
         text = "这是一段普通的项目说明，包含预算 12 万元和 3 个岗位，不包含个人敏感信息。"
         self.assertEqual(dlp.detect(text), [])
 
+    def test_builtin_ipv4_detection_and_redaction(self):
+        findings = dlp.detect("服务器地址 8.8.8.8 与 203.0.113.10 请记录")
+        self.assertEqual([f.type for f in findings], ["ipv4", "ipv4"])
+        redacted, _ = dlp.redact("主机 8.8.8.8 请勿外传")
+        self.assertIn("[REDACTED:IPV4]", redacted)
+        self.assertNotIn("8.8.8.8", redacted)
+        self.assertEqual(dlp.detect(redacted), [])
+
+    def test_ipv4_at_sentence_period_is_detected_and_redacted(self):
+        text = "Connect to server at 8.8.8.8."
+        findings = dlp.detect(text)
+        self.assertEqual([f.type for f in findings], ["ipv4"])
+        redacted, _ = dlp.redact(text)
+        self.assertIn("[REDACTED:IPV4]", redacted)
+        self.assertNotIn("8.8.8.8", redacted)
+        self.assertTrue(redacted.endswith("."))
+        self.assertEqual(dlp.detect(redacted), [])
+        # 更长的点分串/域名样貌仍不误报
+        self.assertEqual(dlp.detect("8.8.8.8.9"), [])
+        self.assertEqual(dlp.detect("8.8.8.8.example"), [])
+
+    def test_ipv4_ignores_local_placeholder_and_version_context(self):
+        for sample in (
+            "127.0.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "192.168.1.1",
+            "10.0.0.5",
+            "169.254.1.1",
+            "v1.2.3.4",
+            "version 1.2.3.4",
+            "版本号 2.3.4.5",
+            "999.1.1.1",
+            "1.2.3",
+            "8.8.8.8.9",
+        ):
+            with self.subTest(sample=sample):
+                self.assertEqual(dlp.detect(sample), [])
+
+    def test_credential_placeholders_not_reported_as_secrets(self):
+        placeholders = (
+            "api_key = YOUR_API_KEY",
+            "password: CHANGE_ME",
+            'token="REPLACE_ME"',
+            "secret=EXAMPLE_TOKEN",
+            'api_key: "sk-xxxxxxxx"',
+            "password=xxxxxxxx",
+            "token=YOUR_TOKEN_HERE",
+            "api_key=placeholder",
+            "password=changeme",
+            "secret=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+        )
+        for sample in placeholders:
+            with self.subTest(sample=sample):
+                self.assertEqual(dlp.detect(sample), [])
+
+        real_samples = (
+            'api_key = "prod9f8e7d6c5b4a3210"',
+            "password: supersecret123",
+            "token=abcd1234efgh",
+            "sk-proj-AbCdEf1234567890_xyz-1234",
+        )
+        for sample in real_samples:
+            with self.subTest(sample=sample):
+                self.assertEqual(
+                    [finding.type for finding in dlp.detect(sample)],
+                    ["api_key"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

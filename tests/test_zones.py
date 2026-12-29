@@ -6,6 +6,7 @@ import _bootstrap  # noqa: F401
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -839,8 +840,8 @@ overrides:
             )
             grant_id = decided["grants"][0]["grant_id"]
             released = bob.fetch_grant(grant_id)
-            self.assertEqual(released["mode"], "original")
-            self.assertIn("lisi@example.com", released["content"])
+            self.assertEqual(released["mode"], "redacted")
+            self.assertNotIn("lisi@example.com", released["content"])
 
             # 未写 Wiki 的 AMBER 资源进入申请时被阻断并提示需先补发 Wiki
             no_wiki_req = bob.request_access(
@@ -870,6 +871,420 @@ overrides:
             self.assertTrue(store.verify_audit_chain()["valid"])
         finally:
             store.close()
+
+    def test_gb18030_import_oversize_skip_and_skipped_details(self) -> None:
+        _write_project(self.root)
+        gbk_text = "# 中文 GB18030 观测说明\n近岸叶绿素浓度观测记录。\n"
+        gbk_bytes = gbk_text.encode("gb18030")
+        with self.assertRaises(UnicodeDecodeError):
+            gbk_bytes.decode("utf-8-sig")
+        (self.root / "docs" / "public" / "gbk-note.md").write_bytes(gbk_bytes)
+
+        max_existing = max(
+            path.stat().st_size
+            for path in self.root.rglob("*")
+            if path.is_file()
+        )
+        limit = max_existing + 32
+        oversize_bytes = b"A" * (limit + 128)
+        (self.root / "docs" / "public" / "big.md").write_bytes(oversize_bytes)
+
+        with mock.patch.dict(
+            os.environ, {"CLEARLINK_MAX_TEXT_BYTES": str(limit)}, clear=False
+        ):
+            summary = load_zones(
+                self.root, self.db_path, reset=True, now=FIXED_NOW
+            )
+
+        by_file = {res["file"]: res for res in summary["resources"]}
+        self.assertIn("docs/public/gbk-note.md", by_file)
+        gbk_res = by_file["docs/public/gbk-note.md"]
+        self.assertEqual(gbk_res["encoding"], "gb18030")
+        self.assertEqual(gbk_res["zone"], "GREEN")
+        self.assertNotIn("docs/public/big.md", by_file)
+
+        skipped_by_path = {
+            item["path"]: item for item in summary["skipped_details"]
+        }
+        self.assertEqual(skipped_by_path["docs/public/big.md"]["reason"], "oversize")
+        self.assertEqual(
+            skipped_by_path["docs/public/big.md"]["size"], len(oversize_bytes)
+        )
+        self.assertEqual(
+            skipped_by_path["docs/public/blob.bin"]["reason"], "binary"
+        )
+        self.assertEqual(
+            skipped_by_path["docs/public/nonutf8.txt"]["reason"], "encoding_error"
+        )
+        self.assertEqual(skipped_by_path["docs/public/empty.md"]["reason"], "empty")
+
+        warning_text = "\n".join(summary["warnings"])
+        self.assertIn("GB18030", warning_text)
+        self.assertIn("gbk-note.md", warning_text)
+        self.assertIn("超大文件", warning_text)
+        self.assertIn("big.md", warning_text)
+
+        store = Store(self.db_path)
+        try:
+            stored = store.get_resource(gbk_res["id"])
+            self.assertIsNotNone(stored)
+            self.assertIn("近岸叶绿素浓度观测记录", stored["content"])
+            self.assertTrue(store.verify_audit_chain()["valid"])
+        finally:
+            store.close()
+
+    def test_reimport_preserves_published_higher_wiki_version(self) -> None:
+        _write_project(self.root)
+        load_zones(self.root, self.db_path, reset=True, now=FIXED_NOW)
+
+        store = Store(self.db_path)
+        try:
+            alice = ClearLinkService(store, "alice")
+            payload_v2 = dict(SAFE_WIKI_INTERNAL)
+            payload_v2["abstract"] = "第二版摘要：仅说明评审安排与材料清单。"
+            self.assertEqual(
+                alice.publish_wiki("alice-internal-notes", payload_v2)["wiki_version"],
+                2,
+            )
+            payload_v3 = dict(SAFE_WIKI_INTERNAL)
+            payload_v3["abstract"] = "第三版摘要：仅说明最终评审结论。"
+            published = alice.publish_wiki("alice-internal-notes", payload_v3)
+            self.assertEqual(published["wiki_version"], 3)
+        finally:
+            store.close()
+
+        reimported = load_zones(self.root, self.db_path, reset=False, now=FIXED_NOW)
+        self.assertTrue(
+            any("保留既有版本" in warning for warning in reimported["warnings"]),
+            msg=reimported["warnings"],
+        )
+        store = Store(self.db_path)
+        try:
+            kept = store.get_resource("alice-internal-notes")
+            self.assertEqual(kept["wiki_version"], 3)
+            self.assertIn("第三版摘要", kept["wiki"]["abstract"])
+        finally:
+            store.close()
+
+        overwritten = load_zones(
+            self.root,
+            self.db_path,
+            reset=False,
+            overwrite_wiki=True,
+            now=FIXED_NOW,
+        )
+        self.assertFalse(
+            any("保留既有版本" in warning for warning in overwritten["warnings"])
+        )
+        store = Store(self.db_path)
+        try:
+            reset_wiki = store.get_resource("alice-internal-notes")
+            self.assertEqual(reset_wiki["wiki_version"], 1)
+            self.assertEqual(
+                reset_wiki["wiki"]["abstract"], SAFE_WIKI_INTERNAL["abstract"]
+            )
+            self.assertTrue(store.verify_audit_chain()["valid"])
+        finally:
+            store.close()
+
+    def test_prune_archives_missing_owner_resources_and_blocks_reads(self) -> None:
+        _write_project(self.root)
+        summary = load_zones(self.root, self.db_path, reset=True, now=FIXED_NOW)
+        by_file = {res["file"]: res for res in summary["resources"]}
+        old_green_id = by_file["docs/public/guide.md"]["id"]
+
+        # 另一个 owner 的资源不属于本清单 owner，绝不能被误删/误归档
+        store = Store(self.db_path)
+        try:
+            store.upsert_user(
+                "bob",
+                "Bob",
+                role="member",
+                org="协作组",
+                clearance="AMBER",
+                created_at=models.iso(FIXED_NOW),
+            )
+            store.upsert_resource(
+                "bob-own-green",
+                title="Bob 自有公开资料",
+                zone="GREEN",
+                owner_id="bob",
+                content="Bob 自己的绿色内容。\n",
+                created_at=models.iso(FIXED_NOW),
+                updated_at=models.iso(FIXED_NOW),
+            )
+        finally:
+            store.close()
+
+        # 源文件改名：旧资源 ID 失踪，新路径生成新资源 ID
+        (self.root / "docs" / "public" / "guide.md").rename(
+            self.root / "docs" / "public" / "renamed-guide.md"
+        )
+        new_green_id = make_resource_id("alice", "docs/public/renamed-guide.md")
+
+        not_pruned = load_zones(self.root, self.db_path, reset=False, now=FIXED_NOW)
+        self.assertIn(old_green_id, not_pruned["stale_resource_ids"])
+        self.assertNotIn("bob-own-green", not_pruned["stale_resource_ids"])
+        self.assertEqual(not_pruned["pruned_resource_ids"], [])
+        store = Store(self.db_path)
+        try:
+            self.assertEqual(store.get_resource(old_green_id)["zone"], "GREEN")
+        finally:
+            store.close()
+
+        pruned = load_zones(
+            self.root, self.db_path, reset=False, prune=True, now=FIXED_NOW
+        )
+        self.assertIn(old_green_id, pruned["stale_resource_ids"])
+        self.assertIn(old_green_id, pruned["pruned_resource_ids"])
+
+        store = Store(self.db_path)
+        try:
+            archived = store.get_resource(old_green_id)
+            self.assertEqual(archived["zone"], "RED")
+            self.assertEqual(archived["content"], "")
+            self.assertIn("已删除", archived["title"])
+            self.assertEqual(store.get_resource("bob-own-green")["zone"], "GREEN")
+            self.assertEqual(store.get_resource(new_green_id)["zone"], "GREEN")
+            prune_events = [
+                event
+                for event in store.list_audit(500)
+                if event["action"] == "zone_resource_pruned"
+            ]
+            self.assertTrue(
+                any(event["target_id"] == old_green_id for event in prune_events)
+            )
+            self.assertTrue(store.verify_audit_chain()["valid"])
+
+            bob = ClearLinkService(store, "bob")
+            with self.assertRaises(
+                (ApprovalRequiredError, CompanyApprovalRequiredError)
+            ):
+                bob.read_resource(old_green_id)
+            catalog_ids = {
+                item["resource_id"] for item in bob.search_catalog()["items"]
+            }
+            self.assertNotIn(old_green_id, catalog_ids)
+            self.assertIn(
+                "公开指南", bob.read_resource(new_green_id)["content"]
+            )
+            self.assertTrue(store.verify_audit_chain()["valid"])
+        finally:
+            store.close()
+
+    def test_prune_provenance_isolates_same_owner_projects_and_manual_resources(self) -> None:
+        root_a = self.tmp / "proj-a"
+        root_b = self.tmp / "proj-b"
+        _write_project(root_a)
+        _write_project(root_b)
+        (root_a / "docs" / "public" / "a-only.md").write_text(
+            "# 项目 A 独有文档\n仅属于项目 A。\n", encoding="utf-8"
+        )
+        (root_b / "docs" / "public" / "b-only.md").write_text(
+            "# 项目 B 独有文档\n仅属于项目 B。\n", encoding="utf-8"
+        )
+
+        # 项目 A 首次导入（含 provenance 哈希）
+        load_zones(root_a, self.db_path, reset=True, now=FIXED_NOW)
+        a_only_id = make_resource_id("alice", "docs/public/a-only.md")
+        b_only_id = make_resource_id("alice", "docs/public/b-only.md")
+
+        # 同一 owner alice 手动创建、无 provenance 的演示资源也必须永远不被 prune
+        store = Store(self.db_path)
+        try:
+            store.upsert_resource(
+                "alice-manual-demo",
+                title="机主手工演示资源",
+                zone="GREEN",
+                owner_id="alice",
+                content="手工演示内容，不属于任何 zones 项目。\n",
+                created_at=models.iso(FIXED_NOW),
+                updated_at=models.iso(FIXED_NOW),
+            )
+        finally:
+            store.close()
+
+        # 项目 B 导入并尝试 prune：A 独有资源 provenance 属于 A，不得被误判 stale/prune
+        summary_b = load_zones(
+            root_b, self.db_path, reset=False, prune=True, now=FIXED_NOW
+        )
+        self.assertNotIn(a_only_id, summary_b["stale_resource_ids"])
+        self.assertNotIn(a_only_id, summary_b["pruned_resource_ids"])
+        self.assertNotIn("alice-manual-demo", summary_b["stale_resource_ids"])
+        store = Store(self.db_path)
+        try:
+            self.assertEqual(store.get_resource(a_only_id)["zone"], "GREEN")
+            self.assertIn(
+                "项目 A 独有文档", store.get_resource(a_only_id)["content"]
+            )
+            self.assertEqual(
+                store.get_resource("alice-manual-demo")["zone"], "GREEN"
+            )
+        finally:
+            store.close()
+
+        # 项目 A 再导入并 prune：B 独有资源 provenance 属于 B，仍不得被误删
+        summary_a = load_zones(
+            root_a, self.db_path, reset=False, prune=True, now=FIXED_NOW
+        )
+        self.assertNotIn(b_only_id, summary_a["stale_resource_ids"])
+        self.assertNotIn(b_only_id, summary_a["pruned_resource_ids"])
+        store = Store(self.db_path)
+        try:
+            self.assertEqual(store.get_resource(b_only_id)["zone"], "GREEN")
+            self.assertIn(
+                "项目 B 独有文档", store.get_resource(b_only_id)["content"]
+            )
+        finally:
+            store.close()
+
+        # 删除项目 A 自己的独有文件后：仅 provenance 归属 A 的资源被 Fail-Closed 归档
+        (root_a / "docs" / "public" / "a-only.md").unlink()
+        summary_prune = load_zones(
+            root_a, self.db_path, reset=False, prune=True, now=FIXED_NOW
+        )
+        self.assertIn(a_only_id, summary_prune["stale_resource_ids"])
+        self.assertIn(a_only_id, summary_prune["pruned_resource_ids"])
+        self.assertNotIn(b_only_id, summary_prune["stale_resource_ids"])
+        self.assertNotIn("alice-manual-demo", summary_prune["stale_resource_ids"])
+        store = Store(self.db_path)
+        try:
+            archived = store.get_resource(a_only_id)
+            self.assertEqual(archived["zone"], "RED")
+            self.assertEqual(archived["content"], "")
+            self.assertIn("已删除", archived["title"])
+            self.assertEqual(store.get_resource(b_only_id)["zone"], "GREEN")
+            self.assertEqual(
+                store.get_resource("alice-manual-demo")["zone"], "GREEN"
+            )
+            self.assertTrue(store.verify_audit_chain()["valid"])
+        finally:
+            store.close()
+
+    def test_cli_reset_fail_closed_on_corrupt_or_tableless_database(self) -> None:
+        _write_project(self.root)
+        env = os.environ.copy()
+        env.pop("CLEARLINK_HOME", None)
+        env.pop("CLEARLINK_DB_PATH", None)
+
+        def run_cli(home_dir: Path, *extra_args: str):
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--project",
+                    str(self.root),
+                    "--home",
+                    str(home_dir),
+                    *extra_args,
+                ],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+
+        # 1) 损坏的非空数据库：查询失败必须 Fail-Closed 拒绝 --reset
+        corrupt_home = self.tmp / "corrupt-home"
+        corrupt_home.mkdir(parents=True, exist_ok=True)
+        corrupt_db = corrupt_home / "clearlink.db"
+        corrupt_bytes = b"not a valid sqlite database file" * 8
+        corrupt_db.write_bytes(corrupt_bytes)
+        refused_corrupt = run_cli(corrupt_home, "--reset")
+        self.assertNotEqual(refused_corrupt.returncode, 0)
+        self.assertIn(
+            "confirm-destroy-audit", refused_corrupt.stdout + refused_corrupt.stderr
+        )
+        self.assertEqual(corrupt_db.read_bytes(), corrupt_bytes)
+
+        # 2) 合法 SQLite 但缺少 audit_events 表：表异常同样必须 Fail-Closed 拒绝
+        tableless_home = self.tmp / "tableless-home"
+        tableless_home.mkdir(parents=True, exist_ok=True)
+        tableless_db = tableless_home / "clearlink.db"
+        conn = sqlite3.connect(str(tableless_db))
+        try:
+            conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO unrelated(value) VALUES ('keep')")
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertGreater(tableless_db.stat().st_size, 0)
+        refused_tableless = run_cli(tableless_home, "--reset")
+        self.assertNotEqual(refused_tableless.returncode, 0)
+        self.assertIn(
+            "confirm-destroy-audit",
+            refused_tableless.stdout + refused_tableless.stderr,
+        )
+
+        # 显式确认后才允许销毁并重建
+        confirmed = run_cli(tableless_home, "--reset", "--confirm-destroy-audit")
+        self.assertEqual(confirmed.returncode, 0, msg=confirmed.stderr)
+        store = Store(tableless_db)
+        try:
+            self.assertEqual(len(store.list_resources()), 6)
+            self.assertTrue(store.verify_audit_chain()["valid"])
+        finally:
+            store.close()
+
+    def test_cli_reset_refuses_destroying_audit_without_confirmation(self) -> None:
+        _write_project(self.root)
+        env = os.environ.copy()
+        env.pop("CLEARLINK_HOME", None)
+        env.pop("CLEARLINK_DB_PATH", None)
+        home_dir = self.tmp / "cli-reset-home"
+
+        def run_cli(*extra_args: str):
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--project",
+                    str(self.root),
+                    "--home",
+                    str(home_dir),
+                    *extra_args,
+                ],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+
+        first = run_cli("--reset")
+        self.assertEqual(first.returncode, 0, msg=first.stderr)
+
+        # 目标库已含审计记录：未显式确认则拒绝销毁并返回非 0
+        refused = run_cli("--reset")
+        self.assertNotEqual(refused.returncode, 0)
+        refused_output = refused.stdout + refused.stderr
+        self.assertIn("confirm-destroy-audit", refused_output)
+        db_file = home_dir / "clearlink.db"
+        store = Store(db_file)
+        try:
+            self.assertEqual(len(store.list_resources()), 6)
+            self.assertTrue(store.verify_audit_chain()["valid"])
+        finally:
+            store.close()
+
+        confirmed = run_cli("--reset", "--confirm-destroy-audit")
+        self.assertEqual(confirmed.returncode, 0, msg=confirmed.stderr)
+        self.assertIn("ClearLink 虚拟分区索引导入完成", confirmed.stdout)
+        store = Store(db_file)
+        try:
+            self.assertEqual(len(store.list_resources()), 6)
+            self.assertTrue(store.verify_audit_chain()["valid"])
+        finally:
+            store.close()
+
+        # Python 函数 reset=True 保持向后兼容（不要求 CLI 确认参数）
+        compat = load_zones(self.root, self.db_path, reset=True, now=FIXED_NOW)
+        self.assertEqual(compat["counts"]["total"], 6)
 
     # ------------------------------------------------------------ CLI
 

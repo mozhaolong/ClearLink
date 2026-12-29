@@ -39,7 +39,8 @@ ClearLink 是一个**本地数据主权优先**的密级感知 Agent 协作审�
    - 授权绑定接收方、机主、资源、分区与有效期；默认 7 天、不限次数；内容修改不使已发授权失效，修改密级/归属或切换红色区策略后失效。
    - **Deny-Overrides-Passthrough**：单资源手动吊销优先于通行模式；一键吊销全部有效授权自动关闭机主已开启的黄色/红色通行模式。
    - 远程断连为两层独立撤销：`clearlink token revoke` 立即阻断后续远程接口调用（401）；Web `/grants` 吊销让未过期授权无法继续兑换。二者互不替代。
-   - 主动敲门建联禁止通过审批授予 `admin`（仅允许 `member` 或 `owner`）；带令牌的审批台 URL 仅供机主本机使用，身份固定为启动参数 `--user`，不接受 `?user=` 切换。
+   - **禁止通过邀请或敲门绑定既有高权账号**：`create_invite` 与 `decide_join_request` 均不得将访客绑定到既有 `owner` / `admin` 账号（也不得绑定审批人本人或高于批准权限的账号）；敲门批准角色仅允许 `member` 或 `owner`，禁止授予 `admin`。`revoke_token` 仅允许 Token 创建者、Token 绑定用户本人或 `admin` 执行。
+   - 带令牌的审批台 URL 仅供机主本机使用，身份固定为启动参数 `--user`，不接受 `?user=` 切换。
    - Web 审批台与 `/portal` 所有 POST 强制 CSRF 令牌与同源校验；`/portal` 零 JavaScript、零外部资源、严格 CSP；会话 Cookie 为 `HttpOnly` + `SameSite`（HTTPS 下加 `Secure`）。
 5. **审计与完整性**：
    - 审计事件组成 SQLite 哈希链，并在数据库外写入 HMAC 锚点（`<db>.audit_anchor.json`；密钥来自 `CLEARLINK_AUDIT_KEY` 或 `<db>.audit_key`，权限尽力 `0600`）。
@@ -54,7 +55,8 @@ ClearLink 是一个**本地数据主权优先**的密级感知 Agent 协作审�
 
 - **本地受信假设**：同一本机同用户权限的恶意进程仍可能读取 Profile、数据库、审计密钥/锚点或进程内存中的 Token；生产场景需 OS 账号隔离、磁盘加密、反向代理鉴权等。未内置 OIDC/OAuth2/mTLS/SPIFFE、OPA/Cedar、高可用集群与多租户配额。
 - **非 DRM**：批准后按原文交付到对端本机的文件无法从技术上收回或禁止复制/转发；吊销只能阻止后续远程调用与未过期授权继续兑换。
-- **DLP 为概率性防护**：内置规则（API Key、私钥块、身份证、手机号、邮箱、银行卡、IPv4）与可选 Presidio 适配可能出现误报/漏报；不支持图片/音视频/压缩包/复杂 DOCX 改写、OCR 或大文件流式 DLP；批准按原文发放的内容仍可能含敏感值（manifest 仅记录命中类型计数）；不能替代人工复核。
+- **最后一公里边界（对端模型上下文外发）**：原文一旦交付给对端 Agent 并被其读取，就会进入对端 Agent 的模型上下文；若对端使用云端 LLM / 在线 Agent 服务，原文可能随请求外发到该服务商或第三方，超出 ClearLink 机主本机网关的控制范围。ClearLink 只能约束“是否交付、交付给谁、何时失效”，无法约束对端模型供应商的数据留存与二次转发。高敏资料应在批准前确认对端模型部署方式（本地模型 / 可信云端 / 不接入云端 LLM），必要时仅使用 Wiki 摘要或脱敏形态。
+- **DLP 为概率性防护**：内置规则（API Key、私钥块、中国大陆身份证、手机号、邮箱、银行卡、IPv4）与可选 Presidio 适配可能出现误报/漏报；不支持图片/音视频/压缩包/复杂 DOCX 改写、OCR 或大文件流式 DLP；批准按原文发放的内容仍可能含敏感值（manifest 仅记录命中类型计数）；不能替代人工复核。
 - **HMAC 审计锚点本地边界**：能同时删除或改写数据库、锚点文件与密钥文件（或从空库重建）的本地攻击者无法被本地锚点检测，需外部 WORM/透明日志。
 - **公共临时隧道信任边界**：`trycloudflare.com` 在 Cloudflare 处终结 TLS、域名重启即变且可能被云端代理风控/限流；Tailscale Funnel 会将网关暴露到公网，协作结束应立即关闭。
 - **企业红色区为占位**：`RED` 默认仅做本地阻断与审计占位，**未对接真实企业审批系统**；机主切换 `manual` / `passthrough` 属于本地机主策略，不等同于企业审批。
@@ -77,7 +79,7 @@ ClearLink 是一个**本地数据主权优先**的密级感知 Agent 协作审�
    - `.knock-<request_id>.json` 与 `remote-profiles/<别名>.json` 含明文领取凭据/Token，请勿分享文件内容或提交 Git；怀疑泄露时立即吊销并删除旧 Profile 后重新建联。
    - 不要在第三方 AI 对话中粘贴配对码、Profile 内容、Cookie 或未脱敏的项目原文。
 4. **使用与清理**：
-   - 远程访问用最小角色（默认 `member`、`clearance=AMBER`）；除非确有必要，不要通过敲门或邀请授予 `owner`，也禁止通过敲门授予 `admin`。
+   - 远程访问用最小角色（默认 `member`、`clearance=AMBER`）；除非确有必要，不要通过敲门或邀请授予 `owner`，也禁止通过敲门授予 `admin`；不得通过邀请或敲门把访客绑定到既有 `owner` / `admin` 账号。
    - 不要只关闭隧道就认为已断连：未吊销的 Token/授权在地址再次可达时仍可能生效。合作结束或设备丢失时，按顺序完成「`token revoke` → `/grants` 吊销授权（可一键全部，自动关闭通行模式）→ 停止隧道/网关/审批台 → 合作方删除本地 Profile 与远程 MCP 配置 → `/portal` 退出登录」。
    - 使用自定义 `CLEARLINK_AUDIT_KEY` 时请妥善保管该密钥；丢失/轮换会影响既有审计锚点校验语义，且不要与数据库放在同一公开可读位置。
    - 可选安装 `presidio-analyzer` 时请同时关注其自身的依赖与模型来源安全；未安装时内置规则是唯一 DLP 引擎。
@@ -117,6 +119,7 @@ ClearLink 是一个**本地数据主权优先**的密级感知 Agent 协作审�
 ---
 
 - 通用使用与已知边界：[`README.md`](README.md)
+- 获取非安全类帮助与问题反馈：[`SUPPORT.md`](SUPPORT.md)
 - 跨网络部署指南与排错：[`docs/remote-collaboration.md`](docs/remote-collaboration.md)
 - 跨网协议与威胁模型规格：[`docs/protocol/04-remote-collaboration.md`](docs/protocol/04-remote-collaboration.md)
 - 变更记录：[`CHANGELOG.md`](CHANGELOG.md)

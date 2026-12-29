@@ -266,9 +266,9 @@ class ApprovalAuthorizationTests(SecurityTestCase):
         self.assertEqual(grants[0]["status"], "ACTIVE")
 
     def test_expired_request_cannot_be_decided_directly(self):
-        bob_svc = self.make_service("bob", request_ttl_seconds=10)
+        bob_svc = self.make_service("bob", request_ttl_seconds=60)
         req = self._request_once(bob_svc)
-        self.clock.advance(11)
+        self.clock.advance(61)
         with self.assertRaises(InvalidStateError) as ctx:
             self.alice.decide_batch(
                 req["request_id"],
@@ -377,9 +377,9 @@ class ApprovalAuthorizationTests(SecurityTestCase):
 
 
 class ApprovalReleaseModeTests(SecurityTestCase):
-    """新规则：审批通过后统一按原文（original）发放；requested_mode 仅记录请求意图。"""
+    """分级释放规则：不传 approved_mode 默认原文；显式传入则按所选形态签发并释放。"""
 
-    def test_approval_always_releases_original_for_any_requested_mode(self):
+    def test_default_approval_releases_original_for_any_requested_mode(self):
         for requested in ("summary", "excerpt", "redacted", "original"):
             with self.subTest(requested_mode=requested):
                 req = self._request_once(
@@ -398,7 +398,7 @@ class ApprovalReleaseModeTests(SecurityTestCase):
                 self.assertFalse(out["manifest"]["transform"]["redacted"])
                 self.assertIn("sk-demo-1234567890abcdef", out["content"])
 
-    def test_invalid_approved_mode_is_rejected_without_mutation(self):
+    def test_explicit_approved_mode_releases_selected_form_and_invalid_rejected(self):
         req = self._request_once(resource_id="amber-q3-budget", requested_mode="summary")
         with self.assertRaises(ValidationError):
             self.alice.decide_batch(
@@ -407,10 +407,17 @@ class ApprovalReleaseModeTests(SecurityTestCase):
             )
         self.assertEqual(self.store.get_request(req["request_id"])["status"], "PENDING")
         self.assertEqual(self.store.list_grants(), [])
-        # 兼容旧客户端传入 summary/redacted：实际仍按原文发放
+        # 显式传入合法形态：按机主选择的形态签发与释放
         decided = self._approve_one(self.alice, req, mode="redacted")
-        self.assertEqual(decided["items"][0]["approved_mode"], "original")
-        self.assertEqual(decided["grants"][0]["mode"], "original")
+        self.assertEqual(decided["items"][0]["approved_mode"], "redacted")
+        self.assertEqual(decided["items"][0]["effective_mode"], "redacted")
+        self.assertEqual(decided["grants"][0]["mode"], "redacted")
+        out = self.bob.fetch_grant(decided["grants"][0]["grant_id"])
+        self.assertEqual(out["mode"], "redacted")
+        self.assertEqual(out["manifest"]["mode"], "redacted")
+        self.assertTrue(out["manifest"]["transform"]["redacted"])
+        self._assert_no_secrets(out["content"])
+        self.assertEqual(dlp.detect(out["content"]), [])
 
     def test_release_layer_still_supports_all_modes_for_library_callers(self):
         budget = self.store.get_resource("amber-q3-budget")
@@ -503,12 +510,12 @@ class ResourceAndGrantTests(SecurityTestCase):
         self.assertEqual(stored["uses_left"], models.GRANT_UNLIMITED_USES)
 
     def test_expired_grant_fails_and_marks_expired(self):
-        bob_svc = self.make_service("bob", grant_ttl_seconds=10)
-        alice_svc = self.make_service("alice", grant_ttl_seconds=10)
+        bob_svc = self.make_service("bob", grant_ttl_seconds=60)
+        alice_svc = self.make_service("alice", grant_ttl_seconds=60)
         req = self._request_once(bob_svc)
         decided = self._approve_one(alice_svc, req)
         grant_id = decided["grants"][0]["grant_id"]
-        self.clock.advance(11)
+        self.clock.advance(61)
         with self.assertRaises(GrantInvalidError) as ctx:
             bob_svc.fetch_grant(grant_id)
         self.assertEqual(ctx.exception.code, "GRANT_INVALID")
@@ -882,12 +889,12 @@ class InjectionAndConfusionTests(SecurityTestCase):
         )
         self.assertEqual(decided["status"], "APPROVED")
         self.assertEqual(decided["items"][0]["status"], "APPROVED")
-        self.assertEqual(decided["items"][0]["approved_mode"], "original")
+        self.assertEqual(decided["items"][0]["approved_mode"], "summary")
         self.assertEqual(len(decided["grants"]), 1)
         grant = decided["grants"][0]
         self.assertNotEqual(grant["grant_id"], "grt_forged")
         self.assertEqual(grant["recipient_id"], "bob")
-        self.assertEqual(grant["mode"], "original")
+        self.assertEqual(grant["mode"], "summary")
         self.assertEqual(grant["uses_left"], models.GRANT_UNLIMITED_USES)
         self.assertEqual(self.alice.whoami()["role"], "owner")
         self.assertEqual(self.bob.whoami()["role"], "member")
@@ -1181,6 +1188,31 @@ class WikiAndDlpLeakTests(SecurityTestCase):
         self.assertTrue(tail["chain"]["valid"])
         self._assert_no_secrets(tail)
         self._assert_no_secrets(self.dumps(tail))
+
+    def test_red_probe_errors_and_blocked_responses_never_echo_sensitive_title(self):
+        red_title = self.store.get_resource("red-ma-target")["title"]
+        self.assertIn("并购意向书", red_title)
+        for svc in (self.bob, self.carol, self.dave, self.root):
+            with self.subTest(probe=svc.user_id):
+                with self.assertRaises(CompanyApprovalRequiredError) as ctx:
+                    svc.read_resource("red-ma-target")
+                error_blob = str(ctx.exception) + "\n" + self.dumps(ctx.exception.to_dict())
+                self.assertNotIn("并购意向书", error_blob)
+                self.assertNotIn(red_title, error_blob)
+                self.assertNotIn("并购意向书", self.dumps(ctx.exception.details))
+
+                wiki_probe = svc.get_wiki("red-ma-target")
+                self.assertNotIn("并购意向书", self.dumps(wiki_probe))
+                self.assertNotIn(red_title, self.dumps(wiki_probe))
+
+                request_probe = svc.request_access(
+                    purpose="RED 标题探测负例",
+                    items=[{"resource_id": "red-ma-target", "requested_mode": "summary"}],
+                )
+                self.assertEqual(request_probe["requests"], [])
+                probe_blob = self.dumps(request_probe)
+                self.assertNotIn("并购意向书", probe_blob)
+                self.assertNotIn(red_title, probe_blob)
 
     def test_error_messages_and_details_never_leak_sensitive_values(self):
         with self.assertRaises(ApprovalRequiredError) as ctx:

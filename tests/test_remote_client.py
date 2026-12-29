@@ -19,13 +19,14 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 from urllib.parse import urlencode
 
-from clearlink import portal, remote_client
+from clearlink import __version__, portal, remote_client
 from clearlink.errors import (
     AuthenticationError,
     NotFoundError,
@@ -58,6 +59,13 @@ ROOT = Path(__file__).resolve().parents[1]
 RUN_MCP_SCRIPT = ROOT / "scripts" / "run_mcp.py"
 SENSITIVE_TOKEN = "cltok_test_valid_token_0123456789abcdef"
 PAIR_CODE = "clpair_testpair123456"
+
+
+def _utc_iso_offset(hours: float = 0.0) -> str:
+    """基于当前 UTC 时间生成相对偏移的 ISO 时间字符串，避免硬编码日期过期。"""
+    return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(
+        timespec="seconds"
+    )
 
 
 # ---------------------------------------------------------------- 伪造网关
@@ -201,7 +209,7 @@ class MockGatewayHandler(BaseHTTPRequestHandler):
             if self.command == "GET" and self.path == "/healthz":
                 self._send_json(
                     200,
-                    {"status": "ok", "service": "clearlink-gateway", "version": "1.0.0"},
+                    {"status": "ok", "service": "clearlink-gateway", "version": __version__},
                 )
                 return
             if self.command == "GET" and self.path == "/api/whoami":
@@ -243,7 +251,7 @@ class MockGatewayHandler(BaseHTTPRequestHandler):
                         "gateway": {
                             "mcp_path": "/mcp",
                             "whoami_path": "/api/whoami",
-                            "version": "1.0.0",
+                            "version": __version__,
                             "claim_label": label,
                         },
                     },
@@ -382,7 +390,7 @@ class MockGatewayHandler(BaseHTTPRequestHandler):
                         "gateway": {
                             "mcp_path": "/mcp",
                             "whoami_path": "/api/whoami",
-                            "version": "1.0.0",
+                            "version": __version__,
                         },
                     },
                 )
@@ -423,7 +431,7 @@ class MockGatewayHandler(BaseHTTPRequestHandler):
                     result: Dict[str, Any] = {
                         "protocolVersion": params.get("protocolVersion") or "2025-06-18",
                         "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {"name": "clearlink-remote", "version": "1.0.0"},
+                        "serverInfo": {"name": "clearlink-remote", "version": __version__},
                     }
                 elif method == "tools/list":
                     result = {
@@ -768,7 +776,7 @@ class ProfileStorageTests(RemoteClientTestBase):
                 "url": "http://127.0.0.1:8790",
                 "token": "cltok_second_secret_987654321",
                 "user_id": "alice",
-                "saved_at": "2026-12-26T00:00:00+00:00",
+                "saved_at": _utc_iso_offset(-1),
             },
             home=self.home,
         )
@@ -1737,8 +1745,8 @@ class PortalRequestsViewTests(unittest.TestCase):
                 "status": "PENDING",
                 "purpose": "近岸赤潮 <script>alert('p')</script>",
                 "question": "何时可以拿到？",
-                "created_at": "2026-12-26T00:00:00+00:00",
-                "expires_at": "2026-12-27T00:00:00+00:00",
+                "created_at": _utc_iso_offset(-1),
+                "expires_at": _utc_iso_offset(23),
                 "items": [
                     {
                         "resource_id": "res_amber_1",
@@ -2158,7 +2166,7 @@ class RemoteConfigAndHintsTests(RemoteClientTestBase):
                 "token": self.PROFILE_TOKEN,
                 "token_id": "tok_cfg",
                 "user": {"id": "bob", "display_name": "Bob"},
-                "saved_at": "2026-12-26T00:00:00+00:00",
+                "saved_at": _utc_iso_offset(-1),
             },
             home=self.home,
         )

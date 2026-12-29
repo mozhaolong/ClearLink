@@ -349,7 +349,7 @@ WorkBuddy：
 ## 9. 已验证证据（2026-12-25，本机）
 
 - `python scripts\load_lab.py --reset` → exit 0；2 用户 / 21 资源（GREEN=8、AMBER=9、RED=4）、Wiki=9、无绿色区 DLP 命中。
-- `python -m unittest discover -s tests` → 自动化测试全量通过，含 `tests/test_lab.py`、`tests/test_access_policy.py`、`tests/test_policy_ui.py` 回归覆盖。
+- `python -m unittest discover -s tests` → 221 tests OK（skipped=1），含新增 `tests/test_lab.py`（5 项）、`tests/test_access_policy.py`（7 项）、`tests/test_policy_ui.py`（5 项）；详见 `PLAN.md` 验证记录。
 - 访问策略（通行模式）实测：Alice 8787 / Bob 8788 两个审批台均已启动并显示访问策略卡片；浏览器带 `Origin: null` 提交 `/policy` 返回 303 并成功写入策略（随后 `load_lab.py --reset` 恢复默认）。
 - 审批台 `Origin: null` 误伤修复：允许无跨站 Referer 的 `Origin: null` 表单提交，同时保持跨站 Origin/Referer 拒绝与 CSRF/令牌校验；`tests/test_policy_ui.py::test_decide_with_origin_null_succeeds` 覆盖。
 - MCP stdio 协议级双身份冒烟（临时副本数据库）：Bob 批量申请 → Alice 审批（批准即按原文发放、拒绝其余）→ Bob 兑换 grant 成功且 `mode=original`/`uses_left=-1`；重复兑换仍成功；资源内容修改后原 grant 仍有效并返回最新内容；红色区默认阻断；审计链 `valid=true`。

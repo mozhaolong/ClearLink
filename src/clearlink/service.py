@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 
-from . import dlp, models, notify as notify_module, release, wiki as wiki_module
+from . import config, dlp, models, notify as notify_module, release, wiki as wiki_module
 from .errors import (
     ApprovalRequiredError,
     AuthenticationError,
@@ -70,10 +70,16 @@ from .store import Store
 _REQUEST_TTL = 86400
 # 授权默认一周有效（有效期内不限次数，且不因资源内容更新失效）
 _GRANT_TTL = 7 * 24 * 3600
+# 向无权访问的外部访客返回红色区受限信息时使用的泛化标题，避免回显敏感文档标题
+_RED_RESTRICTED_TITLE = "红色区受限资源"
 
 
 class _InsufficientClearanceReadError(InsufficientClearanceError, ApprovalRequiredError):
     """低密级读取拒绝异常；同时兼容旧调用方按 ApprovalRequiredError 捕获。"""
+
+
+class _RetryRelease(Exception):
+    """授权兑换乐观并发重试信号：预计算快照与事务内状态不一致时回滚重试。"""
 
 
 def _mode_labels() -> Dict[str, str]:
@@ -87,9 +93,9 @@ class ClearLinkService:
         user_id: str,
         *,
         clock: Optional[Callable[[], datetime]] = None,
-        request_ttl_seconds: int = _REQUEST_TTL,
-        grant_ttl_seconds: int = _GRANT_TTL,
-        excerpt_max_chars: int = 600,
+        request_ttl_seconds: Optional[int] = None,
+        grant_ttl_seconds: Optional[int] = None,
+        excerpt_max_chars: Optional[int] = None,
     ) -> None:
         self.store = store
         self.user_id = models.normalize_user_id(user_id)
@@ -98,9 +104,23 @@ class ClearLinkService:
             raise AuthenticationError(f"用户未注册: {self.user_id}（请先 init-demo 或注册用户）")
         self.user = user
         self.clock = clock or models.utcnow
-        self.request_ttl_seconds = int(request_ttl_seconds)
-        self.grant_ttl_seconds = int(grant_ttl_seconds)
-        self.excerpt_max_chars = int(excerpt_max_chars)
+        # 未显式传参时从环境变量配置读取，并与显式传参走同一套边界校验
+        settings: Optional[config.Settings] = None
+        if (
+            request_ttl_seconds is None
+            or grant_ttl_seconds is None
+            or excerpt_max_chars is None
+        ):
+            settings = config.Settings.from_env()
+        self.request_ttl_seconds = config.validate_request_ttl_seconds(
+            settings.request_ttl_seconds if request_ttl_seconds is None else request_ttl_seconds
+        )
+        self.grant_ttl_seconds = config.validate_grant_ttl_seconds(
+            settings.grant_ttl_seconds if grant_ttl_seconds is None else grant_ttl_seconds
+        )
+        self.excerpt_max_chars = config.validate_excerpt_max_chars(
+            settings.excerpt_max_chars if excerpt_max_chars is None else excerpt_max_chars
+        )
 
     # ------------------------------------------------------------ 基础
 
@@ -112,6 +132,20 @@ class ClearLinkService:
 
     def _now_iso(self) -> str:
         return models.iso(self._now())
+
+    @staticmethod
+    def _normalize_pagination(
+        limit: Optional[int], offset: Optional[int]
+    ) -> tuple:
+        """校验分页参数：limit 缺省不限制；offset 默认 0 且必须为非负整数。"""
+        if offset is None:
+            offset = 0
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValidationError("offset 必须是非负整数")
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                raise ValidationError("limit 必须是正整数")
+        return limit, offset
 
     @staticmethod
     def _sanitize_detail(value: Any) -> Any:
@@ -172,16 +206,22 @@ class ClearLinkService:
     # ------------------------------------------------------------ 访问策略（通行模式）
 
     def _policy_for(self, owner_id: str) -> Dict[str, Any]:
-        row = self.store.get_access_policy(owner_id)
+        # 按服务时钟读取策略：已到期的通行模式自动回退为安全默认模式
+        row = self.store.get_access_policy(owner_id, now=self._now())
         if row is None:
             return {
                 "owner_id": owner_id,
                 "amber_mode": AMBER_MODE_APPROVAL,
                 "red_mode": RED_MODE_COMPANY,
+                "expires_at": None,
+                "expired": False,
                 "updated_at": None,
                 "updated_by": None,
             }
-        return row
+        policy = dict(row)
+        policy.setdefault("expires_at", None)
+        policy.setdefault("expired", False)
+        return policy
 
     def _active_passthrough_zones(self, owner_id: str) -> List[str]:
         """返回机主当前开启通行模式的分区列表（按 AMBER、RED 固定顺序）。"""
@@ -292,6 +332,8 @@ class ClearLinkService:
             "amber_mode_label": AMBER_MODE_LABELS.get(policy["amber_mode"], policy["amber_mode"]),
             "red_mode": policy["red_mode"],
             "red_mode_label": RED_MODE_LABELS.get(policy["red_mode"], policy["red_mode"]),
+            "expires_at": policy.get("expires_at"),
+            "expired": bool(policy.get("expired")),
             "updated_at": policy.get("updated_at"),
             "updated_by": policy.get("updated_by"),
             "amber_options": [
@@ -307,12 +349,22 @@ class ClearLinkService:
         *,
         amber_mode: Optional[str] = None,
         red_mode: Optional[str] = None,
+        expires_in_seconds: Optional[int] = None,
+        reason: str = "",
     ) -> Dict[str, Any]:
-        """机主设置自己的黄色/红色文件夹访问策略（正常审批 / 通行模式等）。"""
+        """机主设置自己的黄色/红色文件夹访问策略（正常审批 / 通行模式等）。
+
+        expires_in_seconds 仅在开启通行模式时生效（60 秒 ~ 7 天），到期后通行模式自动失效；
+        两个分区都切回非通行模式时清空 expires_at。
+        """
         if not self._is_owner_role():
             raise PermissionDeniedError("只有机主（owner/admin）可以设置自己的访问策略")
         if amber_mode is None and red_mode is None:
             raise ValidationError("amber_mode 和 red_mode 不能同时为空")
+        reason_text = models.clean_str(reason, "reason", max_len=300, default="")
+        expiry_seconds: Optional[int] = None
+        if expires_in_seconds is not None:
+            expiry_seconds = models.normalize_passthrough_expires_seconds(expires_in_seconds)
         current = self._policy_for(self.user_id)
         new_amber = (
             models.normalize_amber_mode(amber_mode)
@@ -324,14 +376,34 @@ class ClearLinkService:
             if red_mode is not None
             else current["red_mode"]
         )
-        changed = new_amber != current["amber_mode"] or new_red != current["red_mode"]
-        now_iso = self._now_iso()
+        now = self._now()
+        now_iso = models.iso(now)
+        has_passthrough = (
+            new_amber == AMBER_MODE_PASSTHROUGH or new_red == RED_MODE_PASSTHROUGH
+        )
+        current_expires_raw = current.get("expires_at")
+        # 已过期的旧 expires_at 不再续用，避免过期通行模式被意外无限延长
+        current_expires_valid = (
+            current_expires_raw if not current.get("expired") else None
+        )
+        if not has_passthrough:
+            new_expires_at: Optional[str] = None
+        elif expiry_seconds is not None:
+            new_expires_at = models.iso(now + timedelta(seconds=expiry_seconds))
+        else:
+            new_expires_at = current_expires_valid
+        modes_changed = (
+            new_amber != current["amber_mode"] or new_red != current["red_mode"]
+        )
+        expires_changed = new_expires_at != current_expires_valid
+        changed = modes_changed or expires_changed
         if changed:
             with self.store.transaction():
                 self.store.set_access_policy(
                     self.user_id,
                     amber_mode=new_amber,
                     red_mode=new_red,
+                    expires_at=new_expires_at,
                     updated_by=self.user_id,
                     updated_at=now_iso,
                 )
@@ -344,6 +416,8 @@ class ClearLinkService:
                         "amber_mode_after": new_amber,
                         "red_mode_before": current["red_mode"],
                         "red_mode_after": new_red,
+                        "expires_at": new_expires_at,
+                        "reason": reason_text,
                     },
                     ts=now_iso,
                 )
@@ -355,6 +429,7 @@ class ClearLinkService:
                 self.user_id,
                 amber_mode=new_amber,
                 red_mode=new_red,
+                expires_at=new_expires_at,
                 updated_by=self.user_id,
                 updated_at=now_iso,
             )
@@ -457,9 +532,16 @@ class ClearLinkService:
 
     # ------------------------------------------------------------ 目录 / Wiki
 
-    def search_catalog(self, query: str = "", zone: Optional[str] = None) -> Dict[str, Any]:
+    def search_catalog(
+        self,
+        query: str = "",
+        zone: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = 0,
+    ) -> Dict[str, Any]:
         query_text = models.clean_str(query, "query", max_len=200, default="")
         zone_filter = models.normalize_zone(zone) if zone is not None else None
+        page_limit, page_offset = self._normalize_pagination(limit, offset)
         if zone_filter == ZONE_RED:
             raise ValidationError("红色区不进入普通目录，请通过公司审批流程处理")
         terms = [t for t in query_text.casefold().split() if t]
@@ -553,16 +635,15 @@ class ClearLinkService:
             else:  # RED：仅 manual / passthrough 模式会进入普通目录
                 red_policy = policy_of(res["owner_id"])
                 red_mode = red_policy["red_mode"]
+                if red_mode == RED_MODE_COMPANY:
+                    continue
+                red_owner_self = res["owner_id"] == self.user_id and self._is_owner_role()
+                # RED 目录条目不向低密级非机主展示，避免泄露标题/Wiki 元数据
+                if not red_owner_self and self._clearance_rank() < ZONE_RANK[ZONE_RED]:
+                    continue
                 revoked_blocks_passthrough = False
                 if red_mode == RED_MODE_PASSTHROUGH:
-                    if (
-                        res["owner_id"] != self.user_id
-                        and self._clearance_rank() < ZONE_RANK[ZONE_AMBER]
-                    ):
-                        access = "approval_required"
-                        zone_label = "红色区（机主人工审批模式）"
-                        message = "当前用户 clearance 低于 AMBER，无法通过通行模式直接读取红色区资源，请联系机主"
-                    elif self._passthrough_blocked_by_revocation(res, red_policy):
+                    if self._passthrough_blocked_by_revocation(res, red_policy):
                         revoked_blocks_passthrough = True
                         access = "approval_required"
                         zone_label = "红色区（机主人工审批模式）"
@@ -596,7 +677,22 @@ class ClearLinkService:
                     red_item["revoked_blocks_passthrough"] = True
                 items.append(red_item)
         items.sort(key=lambda x: (ZONE_RANK.get(x["zone"], 9), x["resource_id"]))
-        return {"query": query_text, "count": len(items), "items": items}
+        total = len(items)
+        if page_limit is None:
+            page_items = items[page_offset:]
+        else:
+            page_items = items[page_offset : page_offset + page_limit]
+        returned = len(page_items)
+        return {
+            "query": query_text,
+            "count": total,
+            "total": total,
+            "returned": returned,
+            "offset": page_offset,
+            "limit": page_limit,
+            "has_more": page_offset + returned < total,
+            "items": page_items,
+        }
 
     def get_wiki(self, resource_id: str) -> Dict[str, Any]:
         res = self.store.get_resource(resource_id)
@@ -615,9 +711,17 @@ class ClearLinkService:
         if rz == ZONE_RED:
             red_policy = self._policy_for(res["owner_id"])
             red_mode = red_policy["red_mode"]
+            red_owner_self = res["owner_id"] == self.user_id and self._is_owner_role()
+            if red_mode != RED_MODE_COMPANY and not red_owner_self:
+                if self._clearance_rank() < ZONE_RANK[ZONE_RED]:
+                    self._deny_insufficient_clearance_read(res, rz)
             if red_mode == RED_MODE_COMPANY:
+                blocked_base = base
+                if res["owner_id"] != self.user_id:
+                    # 非机主外部访客探测已知 RED ID 时隐藏敏感标题
+                    blocked_base = {**base, "title": _RED_RESTRICTED_TITLE}
                 return {
-                    **base,
+                    **blocked_base,
                     "access": "company_approval_required",
                     "wiki": None,
                     "message": "红色区数据需公司系统审批，本地网关不提供 Wiki 或正文",
@@ -631,20 +735,6 @@ class ClearLinkService:
                     {"wiki_version": wiki["wiki_version"], "requester_id": self.user_id},
                 )
             if red_mode == RED_MODE_PASSTHROUGH:
-                if (
-                    res["owner_id"] != self.user_id
-                    and self._clearance_rank() < ZONE_RANK[ZONE_AMBER]
-                ):
-                    return {
-                        **base,
-                        "zone_label": "红色区（机主人工审批模式）",
-                        "access": "approval_required",
-                        "policy_mode": red_mode,
-                        "wiki": wiki,
-                        "wiki_published": wiki is not None,
-                        "allowed_purposes": res.get("allowed_purposes"),
-                        "message": "当前用户 clearance 低于 AMBER，无法通过通行模式直接读取红色区资源，请联系机主",
-                    }
                 if self._passthrough_blocked_by_revocation(res, red_policy):
                     return {
                         **base,
@@ -878,7 +968,7 @@ class ClearLinkService:
         red_mode = owner_policy["red_mode"]
         owner_self = res["owner_id"] == self.user_id and self._is_owner_role()
         if red_mode == RED_MODE_PASSTHROUGH:
-            if not owner_self and self._clearance_rank() < ZONE_RANK[ZONE_AMBER]:
+            if not owner_self and self._clearance_rank() < ZONE_RANK[ZONE_RED]:
                 self._deny_insufficient_clearance_read(res, rz)
             if self._passthrough_blocked_by_revocation(res, owner_policy):
                 self._audit(
@@ -903,7 +993,7 @@ class ClearLinkService:
         if red_mode == RED_MODE_MANUAL:
             if owner_self:
                 return self._owner_self_read(res)
-            if self._clearance_rank() < ZONE_RANK[ZONE_AMBER]:
+            if self._clearance_rank() < ZONE_RANK[ZONE_RED]:
                 self._deny_insufficient_clearance_read(res, rz)
             self._audit(
                 "resource_read_denied",
@@ -917,7 +1007,7 @@ class ClearLinkService:
                 },
             )
             raise ApprovalRequiredError(
-                f"资源 '{res['title']}' 位于红色区（机主人工审批模式），需机主审批：请通过 clearlink_request_access 批量申请",
+                f"资源 '{res['id']}' 位于红色区（机主人工审批模式），需机主审批：请通过 clearlink_request_access 批量申请",
                 details={
                     "resource_id": res["id"],
                     "zone": rz,
@@ -933,7 +1023,7 @@ class ClearLinkService:
             {"zone": rz, "requester_id": self.user_id},
         )
         raise CompanyApprovalRequiredError(
-            f"资源 '{res['title']}' 位于红色区（RED），必须走公司系统审批，本地网关不释放",
+            f"资源 '{res['id']}' 位于红色区（RED），必须走公司系统审批，本地网关不释放",
             details={"resource_id": res["id"], "zone": rz, "company_approval_required": True},
         )
 
@@ -967,6 +1057,178 @@ class ClearLinkService:
             "published": False,
             "note": "请机主审阅草稿；确认后调用 clearlink_publish_wiki 发布（发布会再次经过 DLP 敏感值校验）",
         }
+
+    # ------------------------------------------------------------ 机主治理与审批预检
+
+    @staticmethod
+    def _high_risk_from_counts(counts: Dict[str, int]) -> bool:
+        # api_key / private_key / id_card / bank_card 任一命中即视为高风险
+        return any(
+            int(counts.get(kind, 0)) > 0
+            for kind in ("api_key", "private_key", "id_card", "bank_card")
+        )
+
+    def _require_owned_resource(self, resource_id: str) -> Dict[str, Any]:
+        if not isinstance(resource_id, str) or not resource_id.strip():
+            raise ValidationError("resource_id 不能为空")
+        res = self.store.get_resource(resource_id.strip())
+        if res is None:
+            raise NotFoundError(f"资源不存在: {resource_id}")
+        if res["owner_id"] != self.user_id or not self._is_owner_role():
+            raise PermissionDeniedError("只有资源机主（owner/admin）本人可以执行该治理操作")
+        return res
+
+    def get_resource_dlp_summary(self, resource_id: str) -> Dict[str, Any]:
+        """机主预检：返回资源正文的 DLP 命中类型计数，绝不包含原始敏感值。"""
+        res = self._require_owned_resource(resource_id)
+        findings = dlp.detect(res.get("content") or "")
+        counts = dlp.summary_counts(findings)
+        return {
+            "resource_id": res["id"],
+            "zone": res["zone"],
+            "total_hits": sum(int(v) for v in counts.values()),
+            "counts": counts,
+            "hit_types": sorted(counts.keys()),
+            "high_risk": self._high_risk_from_counts(counts),
+        }
+
+    def get_resource_preview_for_owner(
+        self, resource_id: str, max_chars: int = 8000
+    ) -> Dict[str, Any]:
+        """机主审批抽屉预览：返回截断正文与脱敏高亮位置，仅写元数据审计。"""
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
+            raise ValidationError("max_chars 必须是正整数")
+        res = self._require_owned_resource(resource_id)
+        content = res.get("content") or ""
+        if not isinstance(content, str):
+            content = ""
+        total_chars = len(content)
+        preview = content[:max_chars]
+        truncated = total_chars > len(preview)
+        findings = dlp.detect(content)
+        counts = dlp.summary_counts(findings)
+        high_risk = self._high_risk_from_counts(counts)
+        highlights: List[Dict[str, Any]] = []
+        preview_len = len(preview)
+        for finding in findings:
+            if finding.start >= preview_len:
+                continue
+            clipped_end = min(finding.end, preview_len)
+            if clipped_end <= finding.start:
+                continue
+            highlights.append(
+                {
+                    "type": finding.type,
+                    "start": finding.start,
+                    "end": clipped_end,
+                }
+            )
+        self._audit(
+            "owner_preview_viewed",
+            "resource",
+            res["id"],
+            {
+                "zone": res["zone"],
+                "total_chars": total_chars,
+                "returned_chars": preview_len,
+                "truncated": truncated,
+                "dlp_counts": counts,
+                "high_risk": high_risk,
+                "highlight_count": len(highlights),
+            },
+        )
+        return {
+            "resource_id": res["id"],
+            "title": res.get("title", ""),
+            "zone": res["zone"],
+            "content": preview,
+            "truncated": truncated,
+            "total_chars": total_chars,
+            "returned_chars": preview_len,
+            "dlp_counts": counts,
+            "high_risk": high_risk,
+            "highlights": highlights,
+        }
+
+    def update_resource_zone(
+        self, resource_id: str, new_zone: str, reason: str = ""
+    ) -> Dict[str, Any]:
+        """机主调整资源分区；事务内同步撤销该资源旧分区的活跃授权并写审计。"""
+        res = self._require_owned_resource(resource_id)
+        target_zone = models.normalize_zone(new_zone)
+        reason_text = models.clean_str(reason, "reason", max_len=300, default="")
+        now_iso = self._now_iso()
+        revoked_ids: List[str] = []
+        with self.store.transaction():
+            current = self.store.get_resource(res["id"])
+            if current is None:
+                raise NotFoundError(f"资源不存在: {resource_id}")
+            if current["owner_id"] != self.user_id or not self._is_owner_role():
+                raise PermissionDeniedError("只有资源机主（owner/admin）本人可以调整资源分区")
+            old_zone = current["zone"]
+            changed = old_zone != target_zone
+            if changed:
+                updated = self.store.update_resource_zone(
+                    resource_id, target_zone, updated_at=now_iso
+                )
+                active_grants = self.store.list_grants(
+                    owner_id=self.user_id, status=models.GRANT_ACTIVE
+                )
+                for grant in active_grants:
+                    if grant.get("resource_id") != resource_id:
+                        continue
+                    self.store.update_grant(
+                        grant["id"],
+                        status=models.GRANT_REVOKED,
+                        revoked_at=now_iso,
+                        revoked_by=self.user_id,
+                        revoke_reason="resource_zone_changed",
+                    )
+                    revoked_ids.append(grant["id"])
+                    self._audit(
+                        "grant_revoked",
+                        "grant",
+                        grant["id"],
+                        {
+                            "resource_id": resource_id,
+                            "recipient_id": grant.get("recipient_id"),
+                            "reason": "resource_zone_changed",
+                            "old_zone": old_zone,
+                            "new_zone": target_zone,
+                        },
+                        ts=now_iso,
+                    )
+                self._audit(
+                    "resource_zone_updated",
+                    "resource",
+                    resource_id,
+                    {
+                        "old_zone": old_zone,
+                        "new_zone": target_zone,
+                        "reason": reason_text,
+                        "revoked_count": len(revoked_ids),
+                        "revoked_grant_ids": revoked_ids,
+                    },
+                    ts=now_iso,
+                )
+            else:
+                updated = current
+        summary = {
+            "resource_id": updated["id"],
+            "title": updated.get("title", ""),
+            "zone": updated["zone"],
+            "zone_label": ZONE_LABELS.get(updated["zone"], updated["zone"]),
+            "owner_id": updated.get("owner_id"),
+            "content_hash": updated.get("content_hash"),
+            "wiki_version": int(updated.get("wiki_version") or 0),
+            "updated_at": updated.get("updated_at"),
+            "old_zone": old_zone,
+            "changed": changed,
+            "revoked_count": len(revoked_ids),
+            "revoked_grant_ids": revoked_ids,
+            "reason": reason_text,
+        }
+        return summary
 
     # ------------------------------------------------------------ 批量申请
 
@@ -1046,9 +1308,13 @@ class ClearLinkService:
             if rz == ZONE_RED:
                 red_mode = policy_of(res["owner_id"])["red_mode"]
                 if red_mode == RED_MODE_COMPANY:
+                    blocked_non = base_non
+                    if not (res["owner_id"] == self.user_id and self._is_owner_role()):
+                        # 非机主外部访客申请 RED 资源时不回显敏感标题
+                        blocked_non = {**base_non, "resource_title": _RED_RESTRICTED_TITLE}
                     non_approval.append(
                         {
-                            **base_non,
+                            **blocked_non,
                             "status": ITEM_BLOCKED_RED,
                             "company_approval_required": True,
                             "message": "红色区必须走公司审批系统，本地网关不创建审批单、不释放内容",
@@ -1062,12 +1328,17 @@ class ClearLinkService:
                     )
                     continue
                 red_owner_self = res["owner_id"] == self.user_id and self._is_owner_role()
-                if not red_owner_self and requester_clearance < ZONE_RANK[ZONE_AMBER]:
+                if not red_owner_self and requester_clearance < ZONE_RANK[ZONE_RED]:
+                    blocked_non = (
+                        base_non
+                        if res["owner_id"] == self.user_id and self._is_owner_role()
+                        else {**base_non, "resource_title": _RED_RESTRICTED_TITLE}
+                    )
                     non_approval.append(
                         {
-                            **base_non,
+                            **blocked_non,
                             "status": ITEM_BLOCKED_CLEARANCE,
-                            "message": "当前用户 clearance 低于 AMBER，无法申请红色区资源",
+                            "message": "当前用户 clearance 低于 RED，无法申请红色区资源",
                         }
                     )
                     self._audit(
@@ -1107,6 +1378,8 @@ class ClearLinkService:
                         {
                             **base_non,
                             "status": ITEM_DENIED_PURPOSE,
+                            "allowed_purposes": list(allowed_purposes),
+                            "hint": "请从 allowed_purposes 列表中原样选择用途重新申请",
                             "message": "申请用途不在该资源允许的 purpose 列表内",
                         }
                     )
@@ -1162,6 +1435,8 @@ class ClearLinkService:
                     {
                         **base_non,
                         "status": ITEM_DENIED_PURPOSE,
+                        "allowed_purposes": list(allowed_purposes),
+                        "hint": "请从 allowed_purposes 列表中原样选择用途重新申请",
                         "message": "申请用途不在该资源允许的 purpose 列表内",
                     }
                 )
@@ -1318,6 +1593,7 @@ class ClearLinkService:
                 "requested_mode": item["requested_mode"],
                 "requested_mode_label": _mode_labels().get(item["requested_mode"], item["requested_mode"]),
                 "approved_mode": item.get("approved_mode"),
+                "effective_mode": item.get("approved_mode"),
                 "approved_mode_label": _mode_labels().get(item.get("approved_mode") or "", None),
                 "reason": item.get("reason", ""),
                 "status": item["status"],
@@ -1334,10 +1610,16 @@ class ClearLinkService:
             if item.get("grant_id"):
                 grant = self.store.get_grant(item["grant_id"])
                 if grant is not None:
+                    unlimited = int(grant["uses_left"]) < 0
+                    entry["mode"] = grant["mode"]
+                    entry["effective_mode"] = grant["mode"]
                     entry["grant_status"] = grant["status"]
                     entry["grant_expires_at"] = grant["expires_at"]
                     entry["grant_uses_left"] = grant["uses_left"]
-                    entry["grant_unlimited"] = int(grant["uses_left"]) < 0
+                    entry["grant_unlimited"] = unlimited
+                    entry["unlimited"] = unlimited
+                    entry["one_time"] = not unlimited
+                    entry["pin_content_hash"] = bool(int(grant.get("pin_content_hash") or 0))
             out_items.append(entry)
         return {
             "request_id": req["id"],
@@ -1365,7 +1647,12 @@ class ClearLinkService:
         detail["viewer"] = self.user_id
         return detail
 
-    def list_approvals(self, status: str = "PENDING") -> Dict[str, Any]:
+    def list_approvals(
+        self,
+        status: str = "PENDING",
+        limit: Optional[int] = None,
+        offset: Optional[int] = 0,
+    ) -> Dict[str, Any]:
         if not self._is_owner_role():
             raise PermissionDeniedError("只有机主（owner/admin）可以查看待审批列表")
         if not isinstance(status, str):
@@ -1373,18 +1660,31 @@ class ClearLinkService:
         status_norm = (status or "PENDING").strip().upper()
         if status_norm not in {"PENDING", "ALL", REQUEST_APPROVED, REQUEST_PARTIAL, REQUEST_DENIED, REQUEST_EXPIRED}:
             raise ValidationError("status 仅支持 PENDING / ALL / APPROVED / PARTIAL / DENIED / EXPIRED")
+        page_limit, page_offset = self._normalize_pagination(limit, offset)
         self._expire_due_requests()
         owner_filter = self.user_id
         filter_status = None if status_norm == "ALL" else status_norm
         requests = self.store.list_requests(owner_id=owner_filter, status=filter_status)
         details = [self._request_detail(req) for req in requests]
         details.sort(key=lambda r: (r["created_at"], r["request_id"]), reverse=True)
+        total = len(details)
+        pending_total = sum(1 for r in details if r["status"] == REQUEST_PENDING)
+        if page_limit is None:
+            page_details = details[page_offset:]
+        else:
+            page_details = details[page_offset : page_offset + page_limit]
+        returned = len(page_details)
         return {
             "viewer": self.user_id,
             "filter": status_norm,
-            "count": len(details),
-            "requests": details,
-            "pending_requests": sum(1 for r in details if r["status"] == REQUEST_PENDING),
+            "count": total,
+            "total": total,
+            "returned": returned,
+            "offset": page_offset,
+            "limit": page_limit,
+            "has_more": page_offset + returned < total,
+            "requests": page_details,
+            "pending_requests": pending_total,
         }
 
     def decide_batch(
@@ -1447,11 +1747,28 @@ class ClearLinkService:
                 item_note = models.clean_str(raw.get("note"), f"decisions[{idx}].note", max_len=300, default="")
                 approved_mode = None
                 effective_ttl: Optional[int] = None
+                one_time = False
+                pin_content_hash = False
+                for flag_key in ("one_time", "pin_content_hash"):
+                    flag_value = raw.get(flag_key, False)
+                    if flag_value is None:
+                        flag_value = False
+                    if not isinstance(flag_value, bool):
+                        raise ValidationError(f"decisions[{idx}].{flag_key} 必须是布尔值")
+                    if flag_key == "one_time":
+                        one_time = flag_value
+                    else:
+                        pin_content_hash = flag_value
                 if decision == models.DECISION_APPROVE:
-                    raw_mode = raw.get("approved_mode") or pending_by_id[item_id]["requested_mode"]
-                    # 兼容旧客户端：仍校验 approved_mode 枚举合法，但批准后统一按原文（original）发放
-                    models.normalize_mode(raw_mode, f"decisions[{idx}].approved_mode")
-                    approved_mode = models.MODE_ORIGINAL
+                    raw_mode = raw.get("approved_mode")
+                    # 未传或空字符串默认按原文（original）发放，保持低摩擦默认向后兼容；
+                    # 显式传入合法枚举时按机主选择的形态签发授权。
+                    if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
+                        approved_mode = models.MODE_ORIGINAL
+                    else:
+                        approved_mode = models.normalize_mode(
+                            raw_mode, f"decisions[{idx}].approved_mode"
+                        )
                     raw_item_ttl = raw.get("grant_ttl_seconds")
                     if raw_item_ttl is not None:
                         effective_ttl = models.normalize_grant_ttl_seconds(
@@ -1465,6 +1782,8 @@ class ClearLinkService:
                     "decision": decision,
                     "approved_mode": approved_mode,
                     "grant_ttl_seconds": effective_ttl,
+                    "one_time": one_time,
+                    "pin_content_hash": pin_content_hash,
                     "note": item_note,
                 }
             if seen != set(pending_by_id):
@@ -1478,6 +1797,7 @@ class ClearLinkService:
                 (requester or {}).get("clearance", ""), 0
             )
             requester_low_clearance = requester_clearance < ZONE_RANK[ZONE_AMBER]
+            requester_red_clearance_low = requester_clearance < ZONE_RANK[ZONE_RED]
             for item in pending:
                 item_id = item["id"]
                 choice = parsed[item_id]
@@ -1513,8 +1833,16 @@ class ClearLinkService:
                         or red_manual_ok
                         or red_passthrough_reapproval_ok
                     )
+                    red_clearance_blocked = (
+                        res is not None
+                        and res["zone"] == ZONE_RED
+                        and red_policy_mode in (RED_MODE_MANUAL, RED_MODE_PASSTHROUGH)
+                        and req["requester_id"] != res["owner_id"]
+                        and requester_red_clearance_low
+                    )
                     if (
                         requester_low_clearance
+                        or red_clearance_blocked
                         or owner_mismatch
                         or res is None
                         or not zone_ok
@@ -1523,6 +1851,9 @@ class ClearLinkService:
                         if requester_low_clearance:
                             stale_reason = "insufficient_clearance"
                             stale_note = "请求方 clearance 已降级至低于 AMBER，原审批失效，请重新申请"
+                        elif red_clearance_blocked:
+                            stale_reason = "insufficient_clearance"
+                            stale_note = "请求方 clearance 低于 RED，原红色区审批失效，请重新申请"
                         elif res is None:
                             stale_reason = "resource_missing"
                             stale_note = "资源不存在，需重新申请"
@@ -1575,6 +1906,9 @@ class ClearLinkService:
                         if choice.get("grant_ttl_seconds") is not None
                         else self.grant_ttl_seconds
                     )
+                    one_time = bool(choice.get("one_time"))
+                    pin_content_hash = bool(choice.get("pin_content_hash"))
+                    grant_uses_left = 1 if one_time else models.GRANT_UNLIMITED_USES
                     grant = {
                         "id": models.new_id("grt"),
                         "request_id": request_id,
@@ -1584,10 +1918,11 @@ class ClearLinkService:
                         "owner_id": self.user_id,
                         "zone": res["zone"],
                         "mode": choice["approved_mode"],
+                        "pin_content_hash": 1 if pin_content_hash else 0,
                         "content_hash": item["content_hash"],
                         "issued_at": now_iso,
                         "expires_at": models.iso(now + timedelta(seconds=grant_ttl)),
-                        "uses_left": models.GRANT_UNLIMITED_USES,
+                        "uses_left": grant_uses_left,
                         "status": models.GRANT_ACTIVE,
                         "policy_version": models.POLICY_VERSION,
                         "approval_note": item_note or note_text,
@@ -1613,6 +1948,11 @@ class ClearLinkService:
                             "zone": None if res is None else res["zone"],
                             "recipient_id": grant["recipient_id"],
                             "mode": grant["mode"],
+                            "effective_mode": grant["mode"],
+                            "one_time": one_time,
+                            "pin_content_hash": pin_content_hash,
+                            "unlimited": not one_time,
+                            "uses_left": grant_uses_left,
                             "expires_at": grant["expires_at"],
                             "grant_ttl_seconds": grant_ttl,
                             "content_hash": grant["content_hash"],
@@ -1627,10 +1967,13 @@ class ClearLinkService:
                             "resource_title": item["resource_title"],
                             "recipient_id": grant["recipient_id"],
                             "mode": grant["mode"],
+                            "effective_mode": grant["mode"],
                             "expires_at": grant["expires_at"],
                             "grant_ttl_seconds": grant_ttl,
-                            "uses_left": models.GRANT_UNLIMITED_USES,
-                            "unlimited": True,
+                            "uses_left": grant_uses_left,
+                            "unlimited": not one_time,
+                            "one_time": one_time,
+                            "pin_content_hash": pin_content_hash,
                         }
                     )
                     decision_audit.append(
@@ -1638,6 +1981,9 @@ class ClearLinkService:
                             "item_id": item_id,
                             "decision": "approve",
                             "approved_mode": choice["approved_mode"],
+                            "effective_mode": choice["approved_mode"],
+                            "one_time": one_time,
+                            "pin_content_hash": pin_content_hash,
                             "status": ITEM_APPROVED,
                         }
                     )
@@ -1702,147 +2048,205 @@ class ClearLinkService:
 
     # ------------------------------------------------------------ 授权兑换 / 管理
 
+    def _fetch_precheck_releasable(
+        self, grant: Dict[str, Any], res: Dict[str, Any], now: datetime
+    ) -> bool:
+        """事务外预判：当前状态是否可能进入受控释放（仅用于提前计算 release，不做任何写入）。"""
+        if grant.get("recipient_id") != self.user_id:
+            return False
+        if grant.get("status") != models.GRANT_ACTIVE:
+            return False
+        try:
+            expires_at = models.parse_iso(grant.get("expires_at") or "")
+        except ValidationError:
+            return False
+        if expires_at <= now:
+            return False
+        if int(grant.get("uses_left") or 0) == 0:
+            return False
+        zone = res.get("zone")
+        required_rank: Optional[int] = None
+        if zone == ZONE_RED:
+            required_rank = ZONE_RANK[ZONE_RED]
+        elif zone == ZONE_AMBER:
+            required_rank = ZONE_RANK[ZONE_AMBER]
+        if required_rank is not None and self._clearance_rank() < required_rank:
+            return False
+        if res.get("owner_id") != grant.get("owner_id"):
+            return False
+        if int(grant.get("pin_content_hash") or 0) and res.get("content_hash") != grant.get(
+            "content_hash"
+        ):
+            return False
+        original_zone = str(grant.get("zone") or "")
+        if original_zone and res.get("zone") != original_zone:
+            return False
+        if zone == ZONE_RED:
+            red_mode = self._policy_for(grant["owner_id"])["red_mode"]
+            return red_mode == RED_MODE_MANUAL
+        return zone == ZONE_AMBER
+
+    def _release_snapshot_key(
+        self, grant: Dict[str, Any], res: Dict[str, Any], red_policy_mode: Optional[str]
+    ) -> str:
+        """生成释放快照指纹，用于确认事务外计算的 release 与事务内最新状态一致。"""
+        return models.canonical_json(
+            {
+                "grant": [
+                    grant.get("id"),
+                    grant.get("request_id"),
+                    grant.get("status"),
+                    grant.get("recipient_id"),
+                    grant.get("owner_id"),
+                    grant.get("resource_id"),
+                    grant.get("zone") or "",
+                    grant.get("mode"),
+                    int(grant.get("pin_content_hash") or 0),
+                    grant.get("expires_at"),
+                    int(grant.get("uses_left") or 0),
+                    int(grant.get("redeem_count") or 0),
+                    grant.get("policy_version"),
+                ],
+                "resource": [
+                    res.get("id"),
+                    res.get("zone"),
+                    res.get("owner_id"),
+                    res.get("content_hash"),
+                    res.get("wiki_version"),
+                    res.get("wiki"),
+                ],
+                "red_policy_mode": red_policy_mode,
+                "excerpt_max_chars": self.excerpt_max_chars,
+            }
+        )
+
     def fetch_grant(self, grant_id: str) -> Dict[str, Any]:
-        now = self._now()
-        now_iso = models.iso(now)
-        pending_error: Optional[Exception] = None
-        result: Optional[Dict[str, Any]] = None
-        with self.store.transaction():
-            grant = self.store.get_grant(grant_id)
-            if grant is None:
-                raise NotFoundError(f"授权不存在: {grant_id}")
-            if grant["recipient_id"] != self.user_id:
-                raise PermissionDeniedError("只有被授权人本人可以兑换该授权")
-            if grant["status"] != models.GRANT_ACTIVE:
-                pending_error = GrantInvalidError(f"授权不可用（状态：{grant['status']}）")
-            else:
-                expired = False
-                try:
-                    expired = models.parse_iso(grant["expires_at"]) <= now
-                except ValidationError:
-                    pending_error = GrantInvalidError("授权有效期非法")
-                    expired = False
-                if pending_error is None and expired:
-                    self.store.update_grant(grant_id, status=models.GRANT_EXPIRED)
-                    self._audit(
-                        "grant_expired",
-                        "grant",
-                        grant_id,
-                        {"resource_id": grant["resource_id"], "mode": grant["mode"]},
-                        ts=now_iso,
+        # 耗时 DLP 释放计算尽量放在 BEGIN IMMEDIATE 写事务之外；
+        # 事务内重新校验完整安全条件并比对快照指纹，保证任何状态变化都不会误放行。
+        for attempt in range(5):
+            now = self._now()
+            now_iso = models.iso(now)
+            pre_key: Optional[str] = None
+            pre_released: Optional[Dict[str, Any]] = None
+            grant_pre = self.store.get_grant(grant_id)
+            if grant_pre is not None:
+                res_pre = self.store.get_resource(grant_pre["resource_id"])
+                if res_pre is not None and self._fetch_precheck_releasable(grant_pre, res_pre, now):
+                    pre_red_mode = (
+                        self._policy_for(grant_pre["owner_id"])["red_mode"]
+                        if res_pre["zone"] == ZONE_RED
+                        else None
                     )
-                    pending_error = GrantInvalidError("授权已过期，请重新申请")
-                elif pending_error is None and int(grant["uses_left"]) == 0:
-                    self.store.update_grant(grant_id, status=models.GRANT_USED)
-                    pending_error = GrantInvalidError("授权已使用完毕")
-                elif pending_error is None:
-                    res = self.store.get_resource(grant["resource_id"])
-                    if (
-                        res is not None
-                        and res["zone"] in (ZONE_AMBER, ZONE_RED)
-                        and self._clearance_rank() < ZONE_RANK[ZONE_AMBER]
-                    ):
-                        self._audit(
-                            "grant_redeem_denied",
-                            "grant",
-                            grant_id,
-                            {
-                                "resource_id": grant["resource_id"],
-                                "reason": "insufficient_clearance",
-                            },
-                            ts=now_iso,
-                        )
-                        pending_error = InsufficientClearanceError(
-                            "当前用户 clearance 低于资源要求，无法兑换该授权"
-                        )
-                    elif res is not None and res["owner_id"] != grant["owner_id"]:
-                        self.store.update_grant(grant_id, status=models.GRANT_REVOKED)
-                        self._audit(
-                            "grant_revoked_owner_changed",
-                            "grant",
-                            grant_id,
-                            {
-                                "resource_id": grant["resource_id"],
-                                "mode": grant["mode"],
-                                "reason": "resource_owner_changed",
-                                "original_owner": grant["owner_id"],
-                                "current_owner": res["owner_id"],
-                            },
-                            ts=now_iso,
-                        )
-                        pending_error = StaleResourceError("资源归属已变化，原授权失效，请向新机主重新申请审批")
+                    pre_key = self._release_snapshot_key(grant_pre, res_pre, pre_red_mode)
+                    pre_released = release.build_release(
+                        res_pre,
+                        grant_pre["mode"],
+                        grant_pre,
+                        now_iso=now_iso,
+                        excerpt_max_chars=self.excerpt_max_chars,
+                        allow_red=(res_pre["zone"] == ZONE_RED),
+                    )
+            pending_error: Optional[Exception] = None
+            result: Optional[Dict[str, Any]] = None
+            try:
+                with self.store.transaction():
+                    # 进入写事务后重新采样当前时间，消除 DLP 预计算窗口导致的过期漂移
+                    tx_now = self._now()
+                    now_iso = models.iso(tx_now)
+                    grant = self.store.get_grant(grant_id)
+                    if grant is None:
+                        raise NotFoundError(f"授权不存在: {grant_id}")
+                    if grant["recipient_id"] != self.user_id:
+                        raise PermissionDeniedError("只有被授权人本人可以兑换该授权")
+                    if grant["status"] != models.GRANT_ACTIVE:
+                        pending_error = GrantInvalidError(f"授权不可用（状态：{grant['status']}）")
                     else:
-                        red_policy_mode: Optional[str] = None
-                        if res is not None and res["zone"] == ZONE_RED:
-                            red_policy_mode = self._policy_for(grant["owner_id"])["red_mode"]
-                        # 授权绑定签发时的原始分区：分区升级或降级后旧 grant 一律失效
-                        original_zone = str(grant.get("zone") or "")
-                        zone_binding_mismatch = (
-                            res is not None
-                            and bool(original_zone)
-                            and res["zone"] != original_zone
-                        )
-                        if zone_binding_mismatch:
-                            self.store.update_grant(
+                        expired = False
+                        try:
+                            expired = models.parse_iso(grant["expires_at"]) <= tx_now
+                        except ValidationError:
+                            pending_error = GrantInvalidError("授权有效期非法")
+                            expired = False
+                        if pending_error is None and expired:
+                            self.store.update_grant(grant_id, status=models.GRANT_EXPIRED)
+                            self._audit(
+                                "grant_expired",
+                                "grant",
                                 grant_id,
-                                status=models.GRANT_REVOKED,
-                                revoked_at=now_iso,
-                                revoked_by="system",
-                                revoke_reason="resource_zone_changed",
+                                {"resource_id": grant["resource_id"], "mode": grant["mode"]},
+                                ts=now_iso,
                             )
-                            assert res is not None
-                            if res["zone"] == ZONE_RED and red_policy_mode == RED_MODE_COMPANY:
+                            pending_error = GrantInvalidError("授权已过期，请重新申请")
+                        elif pending_error is None and int(grant["uses_left"]) == 0:
+                            self.store.update_grant(grant_id, status=models.GRANT_USED)
+                            pending_error = GrantInvalidError("授权已使用完毕")
+                        elif pending_error is None:
+                            res = self.store.get_resource(grant["resource_id"])
+                            if res is not None and res["owner_id"] != grant["owner_id"]:
+                                self.store.update_grant(grant_id, status=models.GRANT_REVOKED)
                                 self._audit(
-                                    "grant_revoked_red_zone",
+                                    "grant_revoked_owner_changed",
                                     "grant",
                                     grant_id,
                                     {
                                         "resource_id": grant["resource_id"],
                                         "mode": grant["mode"],
-                                        "reason": "resource_zone_changed",
-                                        "original_zone": original_zone,
-                                        "current_zone": res["zone"],
+                                        "reason": "resource_owner_changed",
+                                        "original_owner": grant["owner_id"],
+                                        "current_owner": res["owner_id"],
                                     },
                                     ts=now_iso,
                                 )
-                                pending_error = CompanyApprovalRequiredError(
-                                    "资源所在红色区已切换为公司系统审批模式（RED），本地授权失效，必须走公司系统审批",
-                                    details={
+                                pending_error = StaleResourceError("资源归属已变化，原授权失效，请向新机主重新申请审批")
+                            elif (
+                                int(grant.get("pin_content_hash") or 0)
+                                and res.get("content_hash") != grant.get("content_hash")
+                            ):
+                                # 版本锁定授权：资源内容与审批时快照不一致时立即拒绝并撤销
+                                self.store.update_grant(
+                                    grant_id,
+                                    status=models.GRANT_REVOKED,
+                                    revoked_at=now_iso,
+                                    revoked_by="system",
+                                    revoke_reason="content_changed_pinned",
+                                )
+                                self._audit(
+                                    "grant_revoked_content_changed",
+                                    "grant",
+                                    grant_id,
+                                    {
                                         "resource_id": grant["resource_id"],
-                                        "zone": res["zone"],
-                                        "company_approval_required": True,
+                                        "mode": grant["mode"],
+                                        "reason": "content_changed_pinned",
+                                        "granted_content_hash": grant.get("content_hash"),
+                                        "current_content_hash": res.get("content_hash"),
                                     },
+                                    ts=now_iso,
+                                )
+                                pending_error = GrantInvalidError(
+                                    "该授权已锁定审批时版本，资源内容已更新，请重新申请"
                                 )
                             else:
-                                self._audit(
-                                    "grant_revoked_zone_changed",
-                                    "grant",
-                                    grant_id,
-                                    {
-                                        "resource_id": grant["resource_id"],
-                                        "mode": grant["mode"],
-                                        "original_zone": original_zone,
-                                        "current_zone": res["zone"],
-                                        "reason": "resource_zone_changed",
-                                    },
-                                    ts=now_iso,
-                                )
-                                pending_error = StaleResourceError(
-                                    "资源分区已变化，原授权失效，请重新申请审批"
-                                )
-                        else:
-                            red_manual_ok = (
-                                res is not None
-                                and res["zone"] == ZONE_RED
-                                and red_policy_mode == RED_MODE_MANUAL
-                            )
-                            zone_ok = res is not None and (res["zone"] == ZONE_AMBER or red_manual_ok)
-                            # 说明：机主在本地修改资源内容后，已签发 grant 仍然有效（按最新内容释放）；
-                            # 仅在资源不存在、归属变更、分区/红色策略失效时撤销授权。
-                            if res is None or not zone_ok:
-                                self.store.update_grant(grant_id, status=models.GRANT_REVOKED)
+                                red_policy_mode: Optional[str] = None
                                 if res is not None and res["zone"] == ZONE_RED:
-                                    if red_policy_mode == RED_MODE_COMPANY:
+                                    red_policy_mode = self._policy_for(grant["owner_id"])["red_mode"]
+                                # 授权绑定签发时的原始分区：分区升级或降级后旧 grant 一律失效
+                                original_zone = str(grant.get("zone") or "")
+                                zone_binding_mismatch = (
+                                    res is not None
+                                    and bool(original_zone)
+                                    and res["zone"] != original_zone
+                                )
+                                if zone_binding_mismatch:
+                                    self.store.update_grant(
+                                        grant_id,
+                                        status=models.GRANT_REVOKED,
+                                        revoked_at=now_iso,
+                                        revoked_by="system",
+                                        revoke_reason="resource_zone_changed",
+                                    )
+                                    assert res is not None
+                                    if res["zone"] == ZONE_RED and red_policy_mode == RED_MODE_COMPANY:
                                         self._audit(
                                             "grant_revoked_red_zone",
                                             "grant",
@@ -1850,7 +2254,8 @@ class ClearLinkService:
                                             {
                                                 "resource_id": grant["resource_id"],
                                                 "mode": grant["mode"],
-                                                "reason": "resource_red_company_policy",
+                                                "reason": "resource_zone_changed",
+                                                "original_zone": original_zone,
                                                 "current_zone": res["zone"],
                                             },
                                             ts=now_iso,
@@ -1863,118 +2268,212 @@ class ClearLinkService:
                                                 "company_approval_required": True,
                                             },
                                         )
-                                    elif red_policy_mode == RED_MODE_PASSTHROUGH:
-                                        self._audit(
-                                            "grant_revoked_red_policy",
-                                            "grant",
-                                            grant_id,
-                                            {
-                                                "resource_id": grant["resource_id"],
-                                                "mode": grant["mode"],
-                                                "reason": "resource_red_passthrough_policy",
-                                                "current_zone": res["zone"],
-                                            },
-                                            ts=now_iso,
-                                        )
-                                        pending_error = StaleResourceError(
-                                            "机主已开启红色区通行模式，原授权失效，请直接读取"
-                                        )
                                     else:
                                         self._audit(
-                                            "grant_revoked_stale",
+                                            "grant_revoked_zone_changed",
                                             "grant",
                                             grant_id,
                                             {
                                                 "resource_id": grant["resource_id"],
                                                 "mode": grant["mode"],
-                                                "reason": "content_hash_or_zone_changed",
+                                                "original_zone": original_zone,
                                                 "current_zone": res["zone"],
+                                                "reason": "resource_zone_changed",
                                             },
                                             ts=now_iso,
                                         )
                                         pending_error = StaleResourceError(
-                                            "资源内容已变化，原授权失效，请重新申请审批"
+                                            "资源分区已变化，原授权失效，请重新申请审批"
                                         )
                                 else:
-                                    self._audit(
-                                        "grant_revoked_stale",
-                                        "grant",
-                                        grant_id,
-                                        {
-                                            "resource_id": grant["resource_id"],
-                                            "mode": grant["mode"],
-                                            "reason": "content_hash_or_zone_changed",
-                                            "current_zone": None if res is None else res["zone"],
-                                        },
-                                        ts=now_iso,
+                                    red_manual_ok = (
+                                        res is not None
+                                        and res["zone"] == ZONE_RED
+                                        and red_policy_mode == RED_MODE_MANUAL
                                     )
-                                    pending_error = StaleResourceError(
-                                        "资源内容或分区已变化，原授权失效，请重新申请审批"
-                                    )
-                            else:
-                                released = release.build_release(
-                                    res,
-                                    grant["mode"],
-                                    grant,
-                                    now_iso=now_iso,
-                                    excerpt_max_chars=self.excerpt_max_chars,
-                                    allow_red=(res["zone"] == ZONE_RED),
-                                )
-                                old_uses = int(grant["uses_left"])
-                                unlimited = old_uses < 0
-                                if unlimited:
-                                    new_uses = models.GRANT_UNLIMITED_USES
-                                    new_status = models.GRANT_ACTIVE
-                                else:
-                                    new_uses = old_uses - 1
-                                    new_status = (
-                                        models.GRANT_USED if new_uses <= 0 else models.GRANT_ACTIVE
-                                    )
-                                new_redeem_count = int(grant.get("redeem_count") or 0) + 1
-                                self.store.update_grant(
-                                    grant_id,
-                                    uses_left=new_uses,
-                                    status=new_status,
-                                    redeem_count=new_redeem_count,
-                                    last_redeemed_at=now_iso,
-                                )
-                                self._audit(
-                                    "grant_redeemed",
-                                    "grant",
-                                    grant_id,
-                                    {
-                                        "resource_id": grant["resource_id"],
-                                        "zone": res["zone"],
-                                        "mode": grant["mode"],
-                                        "release_hash": released["manifest"]["release_hash"],
-                                        "dlp_findings": released["manifest"].get("dlp_findings", {}),
-                                        "uses_left_after": new_uses,
-                                        "unlimited": unlimited,
-                                        "redeem_count": new_redeem_count,
-                                        "policy_version": grant.get(
-                                            "policy_version", models.POLICY_VERSION
-                                        ),
-                                    },
-                                    ts=now_iso,
-                                )
-                                result = {
-                                    "grant_id": grant_id,
-                                    "request_id": grant["request_id"],
-                                    "resource_id": grant["resource_id"],
-                                    "zone": res["zone"],
-                                    "mode": grant["mode"],
-                                    "mode_label": _mode_labels().get(grant["mode"], grant["mode"]),
-                                    "content": released["content"],
-                                    "manifest": released["manifest"],
-                                    "uses_left": new_uses,
-                                    "unlimited": unlimited,
-                                    "redeem_count": new_redeem_count,
-                                    "last_redeemed_at": now_iso,
-                                }
-        if pending_error is not None:
-            raise pending_error
-        assert result is not None
-        return result
+                                    zone_ok = res is not None and (res["zone"] == ZONE_AMBER or red_manual_ok)
+                                    # 说明：机主在本地修改资源内容后，已签发 grant 仍然有效（按最新内容释放）；
+                                    # 仅在资源不存在、归属变更、分区/红色策略失效时撤销授权。
+                                    if res is None or not zone_ok:
+                                        self.store.update_grant(grant_id, status=models.GRANT_REVOKED)
+                                        if res is not None and res["zone"] == ZONE_RED:
+                                            if red_policy_mode == RED_MODE_COMPANY:
+                                                self._audit(
+                                                    "grant_revoked_red_zone",
+                                                    "grant",
+                                                    grant_id,
+                                                    {
+                                                        "resource_id": grant["resource_id"],
+                                                        "mode": grant["mode"],
+                                                        "reason": "resource_red_company_policy",
+                                                        "current_zone": res["zone"],
+                                                    },
+                                                    ts=now_iso,
+                                                )
+                                                pending_error = CompanyApprovalRequiredError(
+                                                    "资源所在红色区已切换为公司系统审批模式（RED），本地授权失效，必须走公司系统审批",
+                                                    details={
+                                                        "resource_id": grant["resource_id"],
+                                                        "zone": res["zone"],
+                                                        "company_approval_required": True,
+                                                    },
+                                                )
+                                            elif red_policy_mode == RED_MODE_PASSTHROUGH:
+                                                self._audit(
+                                                    "grant_revoked_red_policy",
+                                                    "grant",
+                                                    grant_id,
+                                                    {
+                                                        "resource_id": grant["resource_id"],
+                                                        "mode": grant["mode"],
+                                                        "reason": "resource_red_passthrough_policy",
+                                                        "current_zone": res["zone"],
+                                                    },
+                                                    ts=now_iso,
+                                                )
+                                                pending_error = StaleResourceError(
+                                                    "机主已开启红色区通行模式，原授权失效，请直接读取"
+                                                )
+                                            else:
+                                                self._audit(
+                                                    "grant_revoked_stale",
+                                                    "grant",
+                                                    grant_id,
+                                                    {
+                                                        "resource_id": grant["resource_id"],
+                                                        "mode": grant["mode"],
+                                                        "reason": "content_hash_or_zone_changed",
+                                                        "current_zone": res["zone"],
+                                                    },
+                                                    ts=now_iso,
+                                                )
+                                                pending_error = StaleResourceError(
+                                                    "资源内容已变化，原授权失效，请重新申请审批"
+                                                )
+                                        else:
+                                            self._audit(
+                                                "grant_revoked_stale",
+                                                "grant",
+                                                grant_id,
+                                                {
+                                                    "resource_id": grant["resource_id"],
+                                                    "mode": grant["mode"],
+                                                    "reason": "content_hash_or_zone_changed",
+                                                    "current_zone": None if res is None else res["zone"],
+                                                },
+                                                ts=now_iso,
+                                            )
+                                            pending_error = StaleResourceError(
+                                                "资源内容或分区已变化，原授权失效，请重新申请审批"
+                                            )
+                                    else:
+                                        required_rank = (
+                                            ZONE_RANK[ZONE_RED]
+                                            if res["zone"] == ZONE_RED
+                                            else ZONE_RANK[ZONE_AMBER]
+                                        )
+                                        if self._clearance_rank() < required_rank:
+                                            self._audit(
+                                                "grant_redeem_denied",
+                                                "grant",
+                                                grant_id,
+                                                {
+                                                    "resource_id": grant["resource_id"],
+                                                    "zone": res["zone"],
+                                                    "reason": "insufficient_clearance",
+                                                    "required_clearance": res["zone"],
+                                                },
+                                                ts=now_iso,
+                                            )
+                                            pending_error = InsufficientClearanceError(
+                                                "当前用户 clearance 低于资源要求，无法兑换该授权"
+                                            )
+                                        else:
+                                            current_key = self._release_snapshot_key(
+                                                grant, res, red_policy_mode
+                                            )
+                                            if pre_released is not None and pre_key == current_key:
+                                                released = pre_released
+                                            elif attempt < 4:
+                                                # 事务外快照已过期：回滚本次事务，事务外重新计算后重试
+                                                raise _RetryRelease()
+                                            else:
+                                                released = release.build_release(
+                                                    res,
+                                                    grant["mode"],
+                                                    grant,
+                                                    now_iso=now_iso,
+                                                    excerpt_max_chars=self.excerpt_max_chars,
+                                                    allow_red=(res["zone"] == ZONE_RED),
+                                                )
+                                            old_uses = int(grant["uses_left"])
+                                            unlimited = old_uses < 0
+                                            if unlimited:
+                                                new_uses = models.GRANT_UNLIMITED_USES
+                                                new_status = models.GRANT_ACTIVE
+                                            else:
+                                                new_uses = old_uses - 1
+                                                new_status = (
+                                                    models.GRANT_USED if new_uses <= 0 else models.GRANT_ACTIVE
+                                                )
+                                            new_redeem_count = int(grant.get("redeem_count") or 0) + 1
+                                            self.store.update_grant(
+                                                grant_id,
+                                                uses_left=new_uses,
+                                                status=new_status,
+                                                redeem_count=new_redeem_count,
+                                                last_redeemed_at=now_iso,
+                                            )
+                                            self._audit(
+                                                "grant_redeemed",
+                                                "grant",
+                                                grant_id,
+                                                {
+                                                    "resource_id": grant["resource_id"],
+                                                    "zone": res["zone"],
+                                                    "mode": grant["mode"],
+                                                    "effective_mode": grant["mode"],
+                                                    "one_time": not unlimited,
+                                                    "pin_content_hash": bool(
+                                                        int(grant.get("pin_content_hash") or 0)
+                                                    ),
+                                                    "release_hash": released["manifest"]["release_hash"],
+                                                    "dlp_findings": released["manifest"].get("dlp_findings", {}),
+                                                    "uses_left_after": new_uses,
+                                                    "unlimited": unlimited,
+                                                    "redeem_count": new_redeem_count,
+                                                    "policy_version": grant.get(
+                                                        "policy_version", models.POLICY_VERSION
+                                                    ),
+                                                },
+                                                ts=now_iso,
+                                            )
+                                            result = {
+                                                "grant_id": grant_id,
+                                                "request_id": grant["request_id"],
+                                                "resource_id": grant["resource_id"],
+                                                "zone": res["zone"],
+                                                "mode": grant["mode"],
+                                                "effective_mode": grant["mode"],
+                                                "mode_label": _mode_labels().get(grant["mode"], grant["mode"]),
+                                                "pin_content_hash": bool(
+                                                    int(grant.get("pin_content_hash") or 0)
+                                                ),
+                                                "content": released["content"],
+                                                "manifest": released["manifest"],
+                                                "uses_left": new_uses,
+                                                "unlimited": unlimited,
+                                                "one_time": not unlimited,
+                                                "redeem_count": new_redeem_count,
+                                                "last_redeemed_at": now_iso,
+                                            }
+            except _RetryRelease:
+                continue
+            if pending_error is not None:
+                raise pending_error
+            assert result is not None
+            return result
+        raise RuntimeError("授权兑换并发重试次数耗尽，请稍后重试")
 
     def _expire_overdue_grants(self, now: Optional[datetime] = None) -> int:
         """惰性将所有已过（expires_at <= now）的 ACTIVE 授权标记为 EXPIRED。"""
@@ -2015,6 +2514,7 @@ class ClearLinkService:
             self.user_id,
             amber_mode=new_amber,
             red_mode=new_red,
+            expires_at=None,
             updated_by=self.user_id,
             updated_at=now_iso,
         )
@@ -2027,6 +2527,7 @@ class ClearLinkService:
                 "amber_mode_after": new_amber,
                 "red_mode_before": policy.get("red_mode"),
                 "red_mode_after": new_red,
+                "expires_at": None,
                 "trigger": trigger,
             },
             ts=now_iso,
@@ -2217,6 +2718,8 @@ class ClearLinkService:
         self,
         status: Optional[str] = None,
         scope: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = 0,
     ) -> Dict[str, Any]:
         scope_norm: Optional[str] = None
         if scope is not None:
@@ -2224,6 +2727,7 @@ class ClearLinkService:
                 raise ValidationError("scope 仅支持 issued 或 received")
             scope_norm = scope.strip().lower()
         status_norm = status.strip().upper() if isinstance(status, str) and status.strip() else None
+        page_limit, page_offset = self._normalize_pagination(limit, offset)
         self._expire_overdue_grants()
         if scope_norm == "issued":
             grants = self.store.list_grants(owner_id=self.user_id, status=status_norm)
@@ -2241,6 +2745,12 @@ class ClearLinkService:
             mine.update(owned)
             grants = sorted(mine.values(), key=lambda g: (g["issued_at"], g["id"]), reverse=True)
 
+        total = len(grants)
+        if page_limit is None:
+            page_grants = grants[page_offset:]
+        else:
+            page_grants = grants[page_offset : page_offset + page_limit]
+
         user_cache: Dict[str, Optional[Dict[str, Any]]] = {}
         resource_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
@@ -2251,15 +2761,22 @@ class ClearLinkService:
             return user["display_name"] if user is not None else user_id
 
         enriched: List[Dict[str, Any]] = []
-        for grant in grants:
+        for grant in page_grants:
             resource_id = grant["resource_id"]
             if resource_id not in resource_cache:
                 resource_cache[resource_id] = self.store.get_resource(resource_id)
             res = resource_cache[resource_id]
             entry = dict(grant)
+            # 兼容保留 id，并补充与 fetch_grant/revoke_grant 入参一致的 grant_id 别名
+            entry["grant_id"] = entry["id"]
             entry["resource_title"] = res["title"] if res is not None else ""
             entry["zone"] = res["zone"] if res is not None else (entry.get("zone") or None)
-            entry["unlimited"] = int(entry.get("uses_left") or 0) < 0
+            unlimited = int(entry.get("uses_left") or 0) < 0
+            entry["mode"] = entry.get("mode")
+            entry["effective_mode"] = entry.get("mode")
+            entry["pin_content_hash"] = bool(int(entry.get("pin_content_hash") or 0))
+            entry["unlimited"] = unlimited
+            entry["one_time"] = not unlimited
             entry["recipient_display_name"] = display_name(entry["recipient_id"])
             entry["owner_display_name"] = display_name(entry["owner_id"])
             entry["redeem_count"] = int(entry.get("redeem_count") or 0)
@@ -2268,10 +2785,16 @@ class ClearLinkService:
             entry["revoked_by"] = entry.get("revoked_by")
             entry["revoke_reason"] = entry.get("revoke_reason") or ""
             enriched.append(entry)
+        returned = len(enriched)
         return {
             "viewer": self.user_id,
             "scope": scope_norm or "all",
-            "count": len(enriched),
+            "count": total,
+            "total": total,
+            "returned": returned,
+            "offset": page_offset,
+            "limit": page_limit,
+            "has_more": page_offset + returned < total,
             "grants": enriched,
         }
 
